@@ -1,0 +1,343 @@
+% !TeX program = lualatex
+\documentclass[final]{beamer}
+
+\usepackage[size=a1,orientation=landscape,scale=1.00]{beamerposter}
+\usepackage{fontspec}
+\usepackage{graphicx}
+\usepackage{mathtools}
+\usepackage{unicode-math}
+\usepackage{qrcode}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,calc,decorations.pathreplacing,positioning}
+
+\setsansfont{TeX Gyre Heros}
+\setmainfont{TeX Gyre Heros}
+\setmathfont{Latin Modern Math}
+
+\definecolor{Ink}{HTML}{071019}
+\definecolor{Panel}{HTML}{0E1B27}
+\definecolor{PanelTwo}{HTML}{132535}
+\definecolor{Line}{HTML}{315066}
+\definecolor{Mist}{HTML}{D7E7EE}
+\definecolor{Muted}{HTML}{9AB1BD}
+\definecolor{Teal}{HTML}{2EC4B6}
+\definecolor{Cyan}{HTML}{5CE1E6}
+\definecolor{Ivory}{HTML}{FFE6B0}
+\definecolor{Gold}{HTML}{FFD166}
+\definecolor{Coral}{HTML}{FF7043}
+\definecolor{Violet}{HTML}{9B87FF}
+
+\setbeamercolor{background canvas}{bg=Ink}
+\setbeamercolor{normal text}{fg=Mist,bg=Ink}
+\setbeamercolor{structure}{fg=Teal}
+\setbeamercolor{block title}{fg=white,bg=PanelTwo}
+\setbeamercolor{block body}{fg=Mist,bg=Panel}
+\setbeamercolor{alerted text}{fg=Gold}
+\setbeamertemplate{navigation symbols}{}
+\setbeamertemplate{blocks}[rounded][shadow=false]
+\setbeamertemplate{itemize item}{\color{Teal}$\blacktriangleright$}
+\setbeamertemplate{itemize subitem}{\color{Cyan}$\bullet$}
+
+\setbeamerfont{normal text}{size=\large}
+\setbeamerfont{block title}{size=\Large,series=\bfseries}
+\setbeamerfont{block body}{size=\large}
+\setbeamerfont{itemize/enumerate body}{size=\large}
+
+\newlength{\outersep}
+\newlength{\gutter}
+\newlength{\colwidth}
+\setlength{\outersep}{1.55cm}
+\setlength{\gutter}{1.15cm}
+\setlength{\colwidth}{\dimexpr(\textwidth-2\outersep-2\gutter)/3\relax}
+
+\newcommand{\term}[1]{\textcolor{Cyan}{\textbf{#1}}}
+\newcommand{\plain}[1]{\textcolor{Ivory}{#1}}
+\newcommand{\ColumnHeading}[2]{%
+  \begin{beamercolorbox}[wd=\linewidth,rounded=true,center]{block title}
+    \begin{minipage}[c][2.84cm][c]{\dimexpr\linewidth-0.84cm\relax}
+      \centering{\fontsize{27}{31}\selectfont\textcolor{Teal}{#1}\hspace{0.25em}\textbf{#2}}
+    \end{minipage}
+  \end{beamercolorbox}\vspace{0.35cm}%
+}
+\newcommand{\SectionLabel}[1]{%
+  \vspace{0.16cm}{\fontsize{23}{27}\selectfont\bfseries\color{Ivory}#1}\par\vspace{0.08cm}%
+}
+
+\newcommand{\HeroPanel}{%
+  \IfFileExists{hero.png}{%
+    \begin{center}
+      \includegraphics[width=\linewidth,height=8.2cm,keepaspectratio]{hero.png}
+    \end{center}%
+  }{%
+    \begin{beamercolorbox}[wd=\linewidth,ht=6.6cm,dp=0.8cm,center,rounded=true]{block body}
+      \vfill
+      {\fontsize{25}{29}\selectfont\bfseries\color{Ivory}HERO RENDER PLACEHOLDER}\par\vspace{0.35cm}
+      {\large Place the Classic preset capture at}\par
+      {\ttfamily\large poster/hero.png}\par\vspace{0.25cm}
+      {\normalsize\color{Muted}Recommended: 1920\,$\times$\,1080, at least 256 accumulated samples.}
+      \vfill
+    \end{beamercolorbox}%
+  }%
+}
+
+\begin{document}
+\begin{frame}[t]
+  \begin{beamercolorbox}[wd=\paperwidth,ht=8.0cm,dp=0.55cm,leftskip=1.55cm,rightskip=1.55cm]{block title}
+    \vspace{0.55cm}
+    {\fontsize{19}{23}\selectfont\bfseries\color{Cyan}\MakeUppercase{Interactive computational mathematics exhibit}}\par\vspace{0.18cm}
+    {\fontsize{47}{53}\selectfont\bfseries The Mandelbulb: Spherical Dynamics, Distance-Estimated Sphere Tracing,\par
+    and Monte Carlo Path Tracing}\par\vspace{0.25cm}
+    {\fontsize{21}{25}\selectfont\color{Muted}One implicit fractal, followed from a nonlinear recurrence to a visible image.}
+  \end{beamercolorbox}
+
+  \vspace{0.65cm}
+  \hspace*{\outersep}%
+  \begin{minipage}[t][40.0cm][t]{\colwidth}
+    \ColumnHeading{1}{Spherical Power Maps and Escape-Time Dynamics of the Mandelbulb}
+
+    \HeroPanel
+    \vspace{0.18cm}
+
+    \SectionLabel{A constructed power map in $\mathbb{R}^{3}$}
+    For $\mathbf z=(x,y,z)$, use radius, azimuth, and elevation
+    \[
+      r=\lVert\mathbf z\rVert_2,\qquad
+      \alpha=\operatorname{atan2}(y,x),\qquad
+      \beta=\operatorname{atan2}\!\left(z,\sqrt{x^2+y^2}\right).
+    \]
+    The order-$n$ \term{spherical power map} raises the radius and multiplies both angles:
+    \[
+      P_n(\mathbf z)=r^n
+      \begin{pmatrix}
+        \cos(n\beta)\cos(n\alpha)\\
+        \cos(n\beta)\sin(n\alpha)\\
+        \sin(n\beta)
+      \end{pmatrix}.
+    \]
+    This is a deliberate three-dimensional construction; it is not ordinary exponentiation in a canonical complex-number algebra.
+
+    \SectionLabel{Escape-time dynamics}
+    Each candidate point $\mathbf c\in\mathbb R^3$ parameterizes an orbit:
+    \[
+      \mathbf z_0=\mathbf 0,\qquad
+      \mathbf z_{k+1}=P_n(\mathbf z_k)+\mathbf c,
+      \qquad
+      \mathcal M_n=\left\{\mathbf c:\sup_{k\ge0}\lVert\mathbf z_k\rVert_2<\infty\right\}.
+    \]
+    \plain{In simple terms:} repeatedly stretch, twist, and translate. Points whose orbits remain bounded belong to the ideal Mandelbulb; rapidly escaping points lie outside it. Software approximates this infinite definition using $K$ iterations and a bailout radius $R_b$:
+    \[
+      \lVert\mathbf z_k\rVert_2>R_b\Rightarrow\text{escaped},
+      \qquad k=0,\ldots,K-1.
+    \]
+
+    \begin{center}
+    \begin{tikzpicture}[x=1cm,y=1cm,>=Latex,font=\small]
+      \draw[Line,line width=1.2pt] (-0.5,0) -- (10.2,0);
+      \draw[Line,line width=1.2pt] (0,-0.5) -- (0,5.2);
+      \draw[Line,line width=1.2pt] (0,0) -- (7.0,3.5);
+      \draw[Teal,line width=1.5pt,->] (0,0) -- (4.8,2.4)
+        node[midway,above left,text=Ivory] {$r$};
+      \draw[Cyan,line width=1.3pt,->] (1.8,0) arc[start angle=0,end angle=26.6,radius=1.8];
+      \node[Cyan] at (2.55,0.62) {$\alpha$};
+      \draw[Violet,line width=1.3pt,->] (3.0,1.5) arc[start angle=206.6,end angle=232,radius=1.1];
+      \node[Violet] at (2.18,1.73) {$\beta$};
+      \fill[Ivory] (4.8,2.4) circle (0.11);
+      \node[anchor=west,text=Mist] at (5.05,2.55) {$\mathbf z$};
+      \draw[Coral,line width=1.5pt,->] (10.8,2.3) -- (13.6,2.3)
+        node[midway,above,text=Gold] {$P_n$};
+      \draw[Line,line width=1.2pt] (14.4,0) -- (24.7,0);
+      \draw[Line,line width=1.2pt] (14.9,-0.5) -- (14.9,5.2);
+      \draw[Teal,line width=1.5pt,->] (14.9,0) -- (22.3,3.7)
+        node[midway,above left,text=Ivory] {$r^n$};
+      \draw[Cyan,line width=1.3pt,->] (17.1,0) arc[start angle=0,end angle=26.6,radius=2.2];
+      \node[Cyan] at (18.0,0.75) {$n\alpha$};
+      \node[Violet] at (21.1,3.45) {$n\beta$};
+      \fill[Ivory] (22.3,3.7) circle (0.11);
+      \node[anchor=west,text=Mist] at (22.55,3.82) {$P_n(\mathbf z)$};
+      \node[anchor=west,text=Muted] at (0,-1.05) {Angles rotate; the radial power creates the bulb's rapidly varying scale.};
+    \end{tikzpicture}
+    \end{center}
+  \end{minipage}%
+  \hspace*{\gutter}%
+  \begin{minipage}[t][40.0cm][t]{\colwidth}
+    \ColumnHeading{2}{Exterior Distance Estimation and Sphere Tracing of Implicit Surfaces}
+
+    \SectionLabel{Exact signed distance versus an exterior estimate}
+    For a solid with boundary $\partial\mathcal M_n$, an ideal \term{signed-distance field} is
+    \[
+      s(\mathbf p)=\sigma(\mathbf p)
+      \inf_{\mathbf q\in\partial\mathcal M_n}\lVert\mathbf p-\mathbf q\rVert_2,
+      \qquad
+      \sigma(\mathbf p)=
+      \begin{cases}-1,&\mathbf p\text{ inside},\\+1,&\mathbf p\text{ outside}.
+      \end{cases}
+    \]
+    The Mandelbulb boundary has no convenient exact SDF. Instead, the renderer propagates a radial derivative beside the escape orbit. With $r_k=\lVert\mathbf z_k\rVert_2$,
+    \[
+      d_{r,0}=1,\qquad
+      d_{r,k+1}=n\,r_k^{\,n-1}d_{r,k}+1.
+    \]
+    Once the orbit escapes, its asymptotic growth gives the \term{exterior distance estimate}
+    \[
+      \widehat d(\mathbf p)\approx
+      \frac{1}{2}\,\frac{r_k\ln r_k}{d_{r,k}}.
+    \]
+    \begin{beamercolorbox}[wd=\linewidth,sep=0.38cm,rounded=true]{block title}
+      \textcolor{Gold}{\textbf{Accuracy note.}}
+      $\widehat d$ is an approximate outside-distance bound, not an exact globally signed distance. A safety factor compensates for under-resolved curvature and numerical error.
+    \end{beamercolorbox}
+
+    \SectionLabel{Sphere tracing along a camera ray}
+    Parameterize a normalized ray by
+    \[
+      \mathbf x(t)=\mathbf o+t\widehat{\mathbf v},\qquad
+      t_{i+1}=t_i+\eta\,\widehat d\!\left(\mathbf x(t_i)\right),
+      \qquad 0<\eta\le1.
+    \]
+    \plain{In simple terms:} the estimate says how far the ray can probably travel through empty space. Large gaps permit large steps; near the boundary the steps automatically shrink. Report a hit if $\widehat d(\mathbf x_i)<\varepsilon$; report a miss if the ray exits the bounding volume or exhausts its step budget.
+
+    \begin{center}
+    \begin{tikzpicture}[x=1cm,y=1cm,>=Latex,font=\small]
+      \fill[PanelTwo] (0,-0.2) rectangle (25.4,10.8);
+      \draw[Line,line width=1.4pt,->] (0.8,2.0) -- (24.2,8.7)
+        node[near start,below,text=Muted] {$\mathbf x(t)=\mathbf o+t\widehat{\mathbf v}$};
+      \fill[Ivory] (0.8,2.0) circle (0.12) node[below,text=Mist] {$\mathbf o$};
+      \draw[Teal,line width=2.0pt]
+        (19.2,0.4) .. controls (18.0,2.1) and (21.7,3.2) .. (20.1,5.2)
+        .. controls (18.8,6.6) and (22.7,8.0) .. (20.8,10.5);
+      \fill[Teal,opacity=0.10]
+        (19.2,0.4) .. controls (18.0,2.1) and (21.7,3.2) .. (20.1,5.2)
+        .. controls (18.8,6.6) and (22.7,8.0) .. (20.8,10.5)
+        -- (25.4,10.8) -- (25.4,-0.2) -- cycle;
+      \foreach \x/\y/\r/\lab in {4.2/2.97/3.25/0,10.35/4.73/2.70/1,15.25/6.13/1.65/2,18.05/6.93/0.75/3,19.25/7.27/0.26/4}{
+        \draw[Cyan!75,line width=1.1pt] (\x,\y) circle (\r);
+        \fill[Ivory] (\x,\y) circle (0.10);
+        \node[below right,text=Mist] at (\x,\y) {$\mathbf x_{\lab}$};
+      }
+      \draw[Gold,line width=1.5pt,->] (19.34,7.31) -- (16.8,9.6)
+        node[above,text=Gold] {$\widehat{\mathbf n}$};
+      \draw[Coral,line width=2pt] (19.0,6.82) -- (19.52,7.72);
+      \node[anchor=west,text=Gold] at (20.0,6.75) {$\widehat d<\varepsilon$};
+      \node[text=Cyan] at (7.0,9.8) {successive safe empty regions};
+      \draw[Cyan,->] (9.5,9.4) -- (11.1,7.0);
+    \end{tikzpicture}
+    \end{center}
+
+    \SectionLabel{Recovering an orientation}
+    A tetrahedral finite difference estimates the gradient with four distance queries:
+    \[
+      \widehat{\mathbf n}(\mathbf p)=
+      \operatorname{normalize}\!\left(
+        \sum_{j=0}^{3}\mathbf k_j\,
+        \widehat d(\mathbf p+\varepsilon_n\mathbf k_j)
+      \right),
+      \quad
+      \mathbf k_j\in\{(1,-1,-1),(-1,-1,1),(-1,1,-1),(1,1,1)\}.
+    \]
+    The normalized gradient points toward increasing distance and becomes the shading normal used by the path tracer.
+  \end{minipage}%
+  \hspace*{\gutter}%
+  \begin{minipage}[t][40.0cm][t]{\colwidth}
+    \ColumnHeading{3}{Monte Carlo Path Tracing of the Rendering Equation}
+
+    \SectionLabel{Light transport as an integral equation}
+    At surface point $\mathbf x$, outgoing radiance is emitted light plus reflected incident light:
+    \[
+      L_o(\mathbf x,\omega_o)=L_e(\mathbf x,\omega_o)+
+      \int_{\Omega^+}
+      f_r(\mathbf x,\omega_i,\omega_o)L_i(\mathbf x,\omega_i)
+      (\mathbf n\!\cdot\!\omega_i)_+\,\mathrm d\omega_i.
+    \]
+    Here $f_r$ is the bidirectional reflectance distribution function (BRDF), $L_i$ is incoming radiance, and $(a)_+=\max(a,0)$ excludes directions below the surface.
+
+    A path tracer replaces the hemisphere integral with random directions $\omega_j\sim p(\omega)$:
+    \[
+      \widehat L_o=L_e+\frac{1}{N}\sum_{j=1}^{N}
+      \frac{f_r(\omega_j)L_i(\omega_j)(\mathbf n\!\cdot\!\omega_j)_+}{p(\omega_j)}.
+    \]
+    \plain{In simple terms:} trace representative paths rather than every possible path, and divide each contribution by how likely that path was to be sampled.
+
+    \SectionLabel{Lambertian importance sampling}
+    For diffuse albedo $\rho$ and cosine-weighted hemisphere sampling,
+    \[
+      f_r=\frac{\rho}{\pi},\qquad
+      p(\omega)=\frac{\cos\theta}{\pi}
+      \quad\Longrightarrow\quad
+      \frac{f_rL_i\cos\theta}{p(\omega)}=\rho L_i.
+    \]
+    Matching the probability density to the cosine term cancels two factors and reduces variance. Along successive diffuse bounces, path throughput evolves as
+    \[
+      T_0=1,\qquad T_{j+1}=T_j\rho_j,
+    \]
+    while visibility rays decide whether a sampled sun direction reaches the light or is occluded by the fractal.
+
+    \begin{center}
+    \begin{tikzpicture}[x=1cm,y=1cm,>=Latex,font=\small]
+      \fill[PanelTwo] (0,0) rectangle (25.4,11.8);
+      \fill[Gold] (22.7,10.1) circle (0.6);
+      \foreach \a in {0,45,...,315}{\draw[Gold,line width=1pt] (22.7,10.1) -- ++(\a:0.95);}
+      \node[text=Gold] at (22.7,8.7) {finite-angle sun};
+      \draw[Teal,line width=2pt]
+        (8.3,0.4) .. controls (9.2,2.1) and (7.3,3.2) .. (9.0,4.4)
+        .. controls (11.0,5.8) and (8.8,7.0) .. (10.2,9.0);
+      \draw[Teal,line width=2pt]
+        (16.5,0.5) .. controls (15.1,2.0) and (17.3,3.4) .. (15.5,5.0)
+        .. controls (14.0,6.7) and (16.5,8.1) .. (15.1,10.8);
+      \fill[Ivory] (1.1,2.0) circle (0.14) node[below,text=Mist] {camera};
+      \draw[Cyan,line width=2pt,->] (1.25,2.12) -- (8.72,4.25)
+        node[midway,below,text=Cyan] {primary ray};
+      \fill[Coral] (8.82,4.28) circle (0.13);
+      \draw[Gold,line width=1.7pt,->] (8.95,4.42) -- (21.95,9.65)
+        node[pos=0.63,above,text=Gold] {visibility sample};
+      \draw[Violet,line width=2pt,->] (8.95,4.36) -- (15.35,5.0)
+        node[midway,below,text=Violet] {diffuse bounce};
+      \fill[Coral] (15.42,5.0) circle (0.13);
+      \draw[Cyan,line width=2pt,->] (15.5,5.12) -- (20.2,7.6)
+        node[midway,below,text=Cyan] {environment};
+      \draw[Ivory,line width=1.4pt,->] (8.82,4.28) -- (7.5,7.0)
+        node[above,text=Ivory] {$\mathbf n_1$};
+      \draw[Ivory,line width=1.4pt,->] (15.42,5.0) -- (17.4,7.2)
+        node[above,text=Ivory] {$\mathbf n_2$};
+      \node[anchor=west,text=Muted] at (0.8,10.8) {$T_0=1$};
+      \node[anchor=west,text=Muted] at (7.9,10.8) {$T_1=\rho_1$};
+      \node[anchor=west,text=Muted] at (14.0,10.8) {$T_2=\rho_1\rho_2$};
+    \end{tikzpicture}
+    \end{center}
+
+    \SectionLabel{Progressive convergence}
+    Independent path samples are accumulated online without storing their history:
+    \[
+      \overline L_N=\overline L_{N-1}+\frac{L^{(N)}-\overline L_{N-1}}{N},
+      \qquad \operatorname{RMSE}(\overline L_N)\propto N^{-1/2}.
+    \]
+    Thus four times as many independent samples approximately halves RMS noise. Moving the camera or changing the scene invalidates the average, so accumulation must restart at $N=0$.
+  \end{minipage}
+
+  \vspace{0.50cm}
+  \hspace*{\outersep}%
+  \begin{beamercolorbox}[wd=\dimexpr\textwidth-2\outersep\relax,ht=4.35cm,dp=0.35cm,leftskip=0.55cm,rightskip=0.55cm,rounded=true]{block body}
+    \begin{minipage}[c][3.85cm][c]{0.72\linewidth}
+      {\fontsize{18}{21}\selectfont\bfseries\color{Ivory}Sources and further reading}\par\vspace{0.13cm}
+      {\fontsize{14.5}{17}\selectfont
+      D. White and P. Nylander, \href{https://www.skytopia.com/project/fractal/mandelbulb.html}{\textcolor{Cyan}{\emph{The Unravelling of the Real 3D Mandelbrot Fractal}}}, 2009
+      \enspace$\bullet$\enspace
+      J. C. Hart, \href{https://doi.org/10.1007/s003710050084}{\textcolor{Cyan}{``Sphere Tracing''}}, \emph{The Visual Computer} 12, 1996
+      \enspace$\bullet$\enspace
+      J. T. Kajiya, \href{https://doi.org/10.1145/15886.15902}{\textcolor{Cyan}{``The Rendering Equation''}}, SIGGRAPH, 1986
+      \enspace$\bullet$\enspace
+      M. Pharr, W. Jakob, and G. Humphreys, \href{https://pbr-book.org/4ed/Sampling_Algorithms/Sampling_Multidimensional_Functions}{\textcolor{Cyan}{\emph{Physically Based Rendering}, 4th ed.}}, 2023.}
+    \end{minipage}\hfill
+    \begin{minipage}[c][3.85cm][c]{0.20\linewidth}
+      \raggedleft
+      \begin{minipage}[c]{4.3cm}
+        \centering{\setlength{\fboxsep}{0.12cm}\colorbox{white}{\qrcode[height=3.35cm]{https://github.com/Searlas-0/mandelbulb-pt}}}
+      \end{minipage}\hspace{0.35cm}%
+      \begin{minipage}[c]{9.0cm}
+        {\fontsize{18}{21}\selectfont\bfseries\color{Ivory}Explore the interactive demo}\par\vspace{0.10cm}
+        {\fontsize{14}{17}\selectfont\color{Muted}Scan for source and local launch instructions.}\par
+        {\fontsize{12}{15}\selectfont\ttfamily\color{Cyan}github.com/Searlas-0/mandelbulb-pt}
+      \end{minipage}
+    \end{minipage}
+  \end{beamercolorbox}
+\end{frame}
+\end{document}
