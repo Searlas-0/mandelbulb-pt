@@ -12,7 +12,7 @@ all: $(POSTER_PDF)
 
 $(POSTER_PDF): $(SOURCE) $(HERO)
 	@mkdir -p $(BUILD_DIR)
-	latexmk -lualatex -interaction=nonstopmode -halt-on-error -file-line-error \
+	latexmk -g -lualatex -interaction=nonstopmode -halt-on-error -file-line-error \
 		-outdir=$(BUILD_DIR) $(SOURCE)
 	cp $(BUILD_PDF) $(POSTER_PDF)
 
