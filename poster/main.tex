@@ -105,7 +105,7 @@
       \alpha=\operatorname{atan2}(y,x),\qquad
       \beta=\operatorname{atan2}\!\left(z,\sqrt{x^2+y^2}\right).
     \]
-    The order-$n$ \term{spherical power map} raises the radius and multiplies both angles:
+    For $n\ge 2$ and $\mathbf z\ne\mathbf 0$, the order-$n$ \term{spherical power map} raises the radius and multiplies both angles:
     \[
       P_n(\mathbf z)=r^n
       \begin{pmatrix}
@@ -114,7 +114,7 @@
         \sin(n\beta)
       \end{pmatrix}.
     \]
-    This is a deliberate three-dimensional construction; it is not ordinary exponentiation in a canonical complex-number algebra.
+    Define $P_n(\mathbf 0)=\mathbf 0$, where the two angles are otherwise undefined. This is a deliberate three-dimensional construction; it is not ordinary exponentiation in a canonical complex-number algebra.
 
     \SectionLabel{Escape-time dynamics}
     Each candidate point $\mathbf c\in\mathbb R^3$ parameterizes an orbit:
@@ -172,9 +172,9 @@
       \begin{cases}-1,&\mathbf p\text{ inside},\\+1,&\mathbf p\text{ outside}.
       \end{cases}
     \]
-    The Mandelbulb boundary has no convenient exact SDF. Instead, the renderer propagates a radial derivative beside the escape orbit. With $r_k=\lVert\mathbf z_k\rVert_2$,
+    The Mandelbulb boundary has no convenient exact SDF. Instead, the renderer propagates an isotropic derivative-norm surrogate beside the escape orbit. It skips the trivial step $\mathbf z_0=\mathbf0\mapsto\mathbf z_1=\mathbf p$ and starts with
     \[
-      d_{r,0}=1,\qquad
+      \mathbf z_1=\mathbf p,\qquad d_{r,1}=1,\qquad
       d_{r,k+1}=n\,r_k^{\,n-1}d_{r,k}+1.
     \]
     Once the orbit escapes, its asymptotic growth gives the \term{exterior distance estimate}
@@ -184,7 +184,7 @@
     \]
     \begin{beamercolorbox}[wd=\linewidth,sep=0.38cm,rounded=true]{block title}
       \textcolor{Gold}{\textbf{Accuracy note.}}
-      $\widehat d$ is an approximate outside-distance bound, not an exact globally signed distance. A safety factor compensates for under-resolved curvature and numerical error.
+      $\widehat d$ is a positive exterior step estimate, not an exact signed distance or a rigorously conservative lower bound. Multiplying it by a safety factor reduces overshoot risk but does not prove the entire step is empty.
     \end{beamercolorbox}
 
     \SectionLabel{Sphere tracing along a camera ray}
@@ -218,7 +218,7 @@
         node[above,text=Gold] {$\widehat{\mathbf n}$};
       \draw[Coral,line width=2pt] (19.0,6.82) -- (19.52,7.72);
       \node[anchor=west,text=Gold] at (20.0,6.75) {$\widehat d<\varepsilon$};
-      \node[text=Cyan] at (7.0,9.8) {successive safe empty regions};
+      \node[text=Cyan] at (7.0,9.8) {successive estimated step regions};
       \draw[Cyan,->] (9.5,9.4) -- (11.1,7.0);
     \end{tikzpicture}
     \end{center}
@@ -250,7 +250,7 @@
     \]
     Here $f_r$ is the bidirectional reflectance distribution function (BRDF), $L_i$ is incoming radiance, and $(a)_+=\max(a,0)$ excludes directions below the surface.
 
-    A path tracer replaces the hemisphere integral with random directions $\omega_j\sim p(\omega)$:
+    A path tracer replaces the hemisphere integral with pseudorandom directions $\omega_j\sim p(\omega)$:
     \[
       \widehat L_o=L_e+\frac{1}{N}\sum_{j=1}^{N}
       \frac{f_r(\omega_j)L_i(\omega_j)(\mathbf n\!\cdot\!\omega_j)_+}{p(\omega_j)}.
@@ -269,7 +269,7 @@
     \[
       T_0=1,\qquad T_{j+1}=T_j\rho_j,
     \]
-    while visibility rays decide whether a sampled sun direction reaches the light or is occluded by the fractal.
+    while visibility rays decide whether a direction sampled across the finite-angle sun is occluded by the fractal. The sun-intensity control is a normalized directional-light scale rather than an absolute radiometric calibration. When another bounce remains after the second interaction, \term{Russian roulette} uses $q=\operatorname{clamp}(\max_c T_c,0.1,0.95)$; a surviving path receives $T\leftarrow T/q$, shortening paths without changing their expected contribution.
 
     \begin{center}
     \begin{tikzpicture}[x=1cm,y=1cm,>=Latex,font=\small]
@@ -305,15 +305,15 @@
     \end{center}
 
     \SectionLabel{Progressive convergence}
-    Independent path samples are accumulated online without storing their history:
+    Pseudorandom path samples are accumulated online without storing every earlier sample:
     \[
       \overline L_N=\overline L_{N-1}+\frac{L^{(N)}-\overline L_{N-1}}{N},
       \qquad \operatorname{RMSE}(\overline L_N)\propto N^{-1/2}.
     \]
-    Thus four times as many independent samples approximately halves RMS noise. Moving the camera or changing the scene invalidates the average, so accumulation must restart at $N=0$.
+    For finite-variance, effectively independent samples, quadrupling $N$ roughly halves RMS noise. A scene or camera change restarts the average at $N=0$.
   \end{minipage}
 
-  \vspace{0.50cm}
+  \vspace{3.00cm}
   \hspace*{\outersep}%
   \begin{beamercolorbox}[wd=\dimexpr\textwidth-2\outersep\relax,ht=4.35cm,dp=0.35cm,leftskip=0.55cm,rightskip=0.55cm,rounded=true]{block body}
     \begin{minipage}[c][3.85cm][c]{0.72\linewidth}
