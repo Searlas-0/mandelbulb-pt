@@ -2,11 +2,13 @@ import { describe, expect, it } from 'vitest';
 import { PRESETS } from '../state/presets';
 import type { RenderRequest } from './types';
 import {
+  createPresentUniformData,
   createTraceSignature,
   createTraceUniformData,
   fitRenderSize,
   normalizeTraceSettings,
   parseHexColor,
+  PRESENT_UNIFORM_SIZE,
   TRACE_UNIFORM_SIZE,
 } from './uniforms';
 
@@ -20,6 +22,12 @@ function classicRequest(mode: RenderRequest['mode'] = 'converging'): RenderReque
 }
 
 describe('renderer uniforms', () => {
+  it('allocates the full aligned presentation uniform structure', () => {
+    const buffer = createPresentUniformData(1.5);
+    expect(buffer.byteLength).toBe(PRESENT_UNIFORM_SIZE);
+    expect(new Float32Array(buffer)[0]).toBe(1.5);
+  });
+
   it('packs the documented twelve-vec4 uniform layout', () => {
     const request: RenderRequest = {
       ...classicRequest(),

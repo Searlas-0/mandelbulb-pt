@@ -1,7 +1,9 @@
 import type { RenderRequest, Vec3 } from './types';
 
 export const TRACE_UNIFORM_SIZE = 192;
-export const PRESENT_UNIFORM_SIZE = 16;
+// `PresentUniforms` contains an f32 followed by a vec3f. WGSL aligns the vec3
+// to 16 bytes, so the complete structure occupies two 16-byte slots.
+export const PRESENT_UNIFORM_SIZE = 32;
 export const MAX_RENDER_PIXELS = 2_073_600;
 
 const TRACE_VECTOR_COUNT = TRACE_UNIFORM_SIZE / 16;
