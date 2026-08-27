@@ -133,6 +133,20 @@ test('renders the exhibit, applies controls and presets, and exports a PNG', asy
     )
     .toBeGreaterThan(0);
 
+  const samplesBeforeExposure = Number(await canvas.getAttribute('data-samples'));
+  const exposureControl = page.getByLabel('Exposure', { exact: true });
+  await exposureControl.evaluate((element: HTMLInputElement) => {
+    element.value = '0.7';
+    element.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await expect(exposureControl).toHaveValue('0.7');
+  await expect
+    .poll(() => canvas.getAttribute('data-samples'))
+    .not.toBe('0');
+  expect(Number(await canvas.getAttribute('data-samples'))).toBeGreaterThanOrEqual(
+    samplesBeforeExposure,
+  );
+
   await page.locator('.control-panel__close').click();
   await expect(panelToggle).toHaveAttribute('aria-expanded', 'false');
 

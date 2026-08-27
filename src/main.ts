@@ -54,8 +54,12 @@ const ui = createExhibitUI({
   initialState,
   callbacks: {
     onSettingsPatch(patch): void {
-      markInteraction();
-      store.patchSettings(patch);
+      const invalidation = store.patchSettings(patch);
+      if (invalidation === 'accumulation') {
+        markInteraction();
+      } else {
+        scheduleFrame();
+      }
     },
     onPresetSelect(presetId): void {
       selectPreset(presetId);
@@ -68,7 +72,6 @@ const ui = createExhibitUI({
       selectPreset(presetId);
     },
     onSaveImage: saveCurrentImage,
-    onInteractionStart: markInteraction,
     onInteractionEnd: scheduleFrame,
     onPanelVisibilityChange(): void {
       scheduleFrame();

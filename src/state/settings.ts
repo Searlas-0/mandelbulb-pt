@@ -54,7 +54,7 @@ export const DEFAULT_SETTINGS: RenderSettings = {
   fovDegrees: 42,
   aperture: 0.008,
   focalDistance: 3.4,
-  exposure: 1,
+  exposure: 0.4,
 };
 
 const NUMERIC_SETTING_KEYS = Object.keys(SETTING_LIMITS) as NumericSettingKey[];
