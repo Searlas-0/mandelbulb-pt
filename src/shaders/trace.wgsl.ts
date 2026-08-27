@@ -101,8 +101,8 @@ fn mandelbulb_distance(point: vec3f) -> DistanceResult {
     estimate = 0.0;
   }
   // The Mandelbulb expression is an exterior distance estimate rather than a
-  // proven exact SDF. The CPU-enforced safety factor supplies the conservative
-  // part of each sphere-tracing step.
+  // proven exact SDF or lower bound. The CPU-enforced safety factor reduces
+  // overshoot risk without making the step rigorously conservative.
   return DistanceResult(min(estimate, uniforms.palette_c_bound.w), max(trap, 0.0), f32(iteration), 1.0);
 }
 
