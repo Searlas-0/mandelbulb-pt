@@ -1,0 +1,161 @@
+import { readFile } from 'node:fs/promises';
+import { expect, test } from '@playwright/test';
+import type { Page } from '@playwright/test';
+
+const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+
+interface WebGPUAvailability {
+  available: boolean;
+  reason: string;
+}
+
+async function probeWebGPU(page: Page): Promise<WebGPUAvailability> {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    await page.waitForLoadState('domcontentloaded');
+    try {
+      return await page.evaluate(async () => {
+        if (!navigator.gpu) {
+          return { available: false, reason: 'navigator.gpu is absent in this Chromium build.' };
+        }
+
+        try {
+          const adapter = await navigator.gpu.requestAdapter();
+          if (!adapter) {
+            return { available: false, reason: 'Chromium could not provide a WebGPU adapter.' };
+          }
+          return { available: true, reason: '' };
+        } catch (error) {
+          return {
+            available: false,
+            reason: `WebGPU adapter request failed: ${error instanceof Error ? error.message : String(error)}`,
+          };
+        }
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (!message.includes('Execution context was destroyed') || attempt === 2) {
+        throw error;
+      }
+    }
+
+    await page.waitForTimeout(100);
+  }
+
+  throw new Error('WebGPU capability probe did not complete.');
+}
+
+function currentSampleCount(value: string): number {
+  const firstValue = value.split('/')[0] ?? '';
+  return Number.parseInt(firstValue.replaceAll(',', '').trim(), 10);
+}
+
+test('renders the exhibit, applies controls and presets, and exports a PNG', async ({ page }) => {
+  const pageErrors: string[] = [];
+  const consoleErrors: string[] = [];
+  const consoleWarnings: string[] = [];
+  page.on('pageerror', (error) => pageErrors.push(error.message));
+  page.on('console', (message) => {
+    if (message.type() === 'error') {
+      consoleErrors.push(message.text());
+    } else if (message.type() === 'warning') {
+      consoleWarnings.push(message.text());
+    }
+  });
+
+  await page.goto('/');
+
+  const availability = await probeWebGPU(page);
+  test.skip(!availability.available, availability.reason);
+
+  const canvas = page.locator(
+    'canvas[aria-label="Interactive path-traced Mandelbulb viewport"]',
+  );
+  await expect(canvas).toBeVisible();
+
+  const overlay = page.locator('.render-overlay');
+  await expect(overlay).toHaveAttribute('data-kind', 'hidden', { timeout: 60_000 });
+  await expect(canvas).not.toHaveAttribute('aria-busy', 'true');
+  await expect
+    .poll(
+      () =>
+        canvas.evaluate((element) => {
+          const viewport = element as HTMLCanvasElement;
+          return viewport.width > 1 && viewport.height > 1;
+        }),
+      { timeout: 60_000, message: 'the WebGPU canvas should receive a physical render size' },
+    )
+    .toBe(true);
+
+  const telemetry = page.getByRole('region', { name: 'Renderer telemetry' });
+  await expect(telemetry).toBeVisible();
+  await expect(telemetry.locator('.telemetry__resolution')).toHaveText(
+    /[\d,]+\s*×\s*[\d,]+\s*@\s*\d+%/,
+  );
+  await expect(telemetry.locator('.telemetry__frame')).toHaveText(/\d+ FPS · \d+(?:\.\d)? ms/);
+  await expect
+    .poll(
+      async () => currentSampleCount(await telemetry.locator('.telemetry__samples').innerText()),
+      { timeout: 60_000, message: 'progressive rendering should accumulate at least one sample' },
+    )
+    .toBeGreaterThan(0);
+
+  const canvasImage = await canvas.screenshot();
+  expect([...canvasImage.subarray(0, PNG_SIGNATURE.length)]).toEqual(PNG_SIGNATURE);
+  expect(canvasImage.byteLength).toBeGreaterThan(1_000);
+
+  const panelToggle = page.getByRole('button', { name: 'Controls', exact: true });
+  if ((await panelToggle.getAttribute('aria-expanded')) !== 'true') {
+    await panelToggle.click();
+  }
+  await expect(panelToggle).toHaveAttribute('aria-expanded', 'true');
+
+  const classicPreset = page.locator('.preset-card[data-preset="classic"]');
+  const emberPreset = page.locator('.preset-card[data-preset="ember"]');
+  await emberPreset.click();
+  await expect(emberPreset).toHaveAttribute('aria-pressed', 'true');
+  await expect(classicPreset).toHaveAttribute('aria-pressed', 'false');
+
+  const powerControl = page.getByLabel('Power', { exact: true });
+  await expect(powerControl).toHaveValue('6');
+  await powerControl.focus();
+  await powerControl.press('ArrowRight');
+  await expect(powerControl).toHaveValue('6.1');
+  await expect(emberPreset).toHaveAttribute('aria-pressed', 'false');
+  await page.getByRole('heading', { name: 'Controls', exact: true }).click();
+
+  await expect(telemetry.locator('.telemetry__mode')).toHaveText('Converging', {
+    timeout: 30_000,
+  });
+  await expect
+    .poll(
+      async () => currentSampleCount(await telemetry.locator('.telemetry__samples').innerText()),
+      { timeout: 60_000, message: 'rendering should resume after a scene edit' },
+    )
+    .toBeGreaterThan(0);
+
+  await page.locator('.control-panel__close').click();
+  await expect(panelToggle).toHaveAttribute('aria-expanded', 'false');
+
+  const saveButton = page.getByRole('button', { name: 'Save PNG', exact: true });
+  await expect(saveButton).toBeEnabled();
+  const downloadPromise = page.waitForEvent('download', { timeout: 60_000 });
+  await saveButton.click();
+  const download = await downloadPromise;
+  expect(await download.failure()).toBeNull();
+  expect(download.suggestedFilename()).toMatch(/\.png$/i);
+
+  const downloadPath = await download.path();
+  expect(downloadPath).not.toBeNull();
+  const png = await readFile(downloadPath as string);
+  expect([...png.subarray(0, PNG_SIGNATURE.length)]).toEqual(PNG_SIGNATURE);
+  expect(png.byteLength).toBeGreaterThan(1_000);
+  await expect(saveButton).toHaveAccessibleName('Save PNG');
+  if (consoleWarnings.length > 0) {
+    test.info().annotations.push({
+      type: 'console warnings',
+      description: consoleWarnings.join('\n').slice(0, 2_000),
+    });
+  }
+  expect(consoleErrors).toEqual([]);
+  expect(pageErrors).toEqual([]);
+});
