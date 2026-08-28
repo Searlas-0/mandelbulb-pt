@@ -796,9 +796,18 @@ fn luminance(color: vec3f) -> f32 {
   return dot(color, vec3f(0.2126, 0.7152, 0.0722));
 }
 
+fn view_light_axis() -> vec3f {
+  let behind_camera = -normalize(uniforms.camera_forward_precision.xyz);
+  if (uniforms.scene_flags.z == 1u) {
+    return behind_camera;
+  }
+  // The geological dome follows camera yaw while retaining an elevated
+  // component, keeping both frontal cliffs and upward-facing terrain legible.
+  return normalize(behind_camera + vec3f(0.0, 0.0, 0.62));
+}
+
 fn environment_radiance(direction: vec3f) -> vec3f {
-  let forward = normalize(uniforms.camera_forward_precision.xyz);
-  let dome_axis = -forward;
+  let dome_axis = view_light_axis();
   let cosine_radius = cos(uniforms.material.z);
   let dome = smoothstep(cosine_radius, 1.0, dot(direction, dome_axis));
   let vertical = 0.3 + 0.7 * clamp(direction.z * 0.5 + 0.5, 0.0, 1.0);
@@ -860,14 +869,14 @@ fn sample_uniform_cone(axis: vec3f, cosine_radius: f32, state: ptr<function, u32
 }
 
 fn dome_pdf(direction: vec3f) -> f32 {
-  let axis = -normalize(uniforms.camera_forward_precision.xyz);
+  let axis = view_light_axis();
   let cosine_radius = cos(uniforms.material.z);
   let solid_angle = TWO_PI * max(1.0 - cosine_radius, 1e-5);
   return select(0.0, 1.0 / solid_angle, dot(direction, axis) >= cosine_radius);
 }
 
 fn sample_dome(state: ptr<function, u32>) -> vec3f {
-  let axis = -normalize(uniforms.camera_forward_precision.xyz);
+  let axis = view_light_axis();
   if (uniforms.scene_flags.z == 1u) {
     return sample_uniform_cone(axis, cos(min(uniforms.material.z, 0.42)), state);
   }
@@ -931,8 +940,8 @@ fn ambient_occlusion(position: vec3f, normal: vec3f, epsilon: f32) -> f32 {
 
 fn analytic_surface(albedo: vec3f, normal: vec3f, view: vec3f, position: vec3f, epsilon: f32) -> vec3f {
   let light = select(
-    -normalize(uniforms.camera_forward_precision.xyz),
-    normalize(-position),
+    view_light_axis(),
+    normalize(camera_origin() - position),
     uniforms.scene_flags.z == 1u
   );
   let evaluation = evaluate_bsdf(normal, view, light, albedo);

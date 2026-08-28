@@ -616,6 +616,7 @@ export class WebGPURenderer {
       { binding: 6, resource: { buffer: transportAov } },
       { binding: 7, resource: { buffer: landscapeReference } },
     ];
+    const displayAndGeometryEntries = fullEntries.filter((entry) => entry.binding !== 5);
     const displayEntries: readonly GPUBindGroupEntry[] = [
       { binding: 0, resource: { buffer: traceUniform } },
       { binding: 3, resource: displayView },
@@ -644,22 +645,22 @@ export class WebGPURenderer {
       flightBindGroup: device.createBindGroup({
         label: 'Flight preview bindings',
         layout: pipelines.flight.getBindGroupLayout(0),
-        entries: fullEntries,
+        entries: displayAndGeometryEntries,
       }),
       geometryBindGroup: device.createBindGroup({
         label: 'Primary G-buffer bindings',
         layout: pipelines.geometry.getBindGroupLayout(0),
-        entries: fullEntries,
+        entries: displayAndGeometryEntries,
       }),
       shadeCachedBindGroup: device.createBindGroup({
         label: 'Cached surface shading bindings',
         layout: pipelines.shadeCached.getBindGroupLayout(0),
-        entries: fullEntries,
+        entries: displayAndGeometryEntries,
       }),
       denoiseBindGroup: device.createBindGroup({
         label: 'Edge-aware denoise bindings',
         layout: pipelines.denoise.getBindGroupLayout(0),
-        entries: fullEntries,
+        entries: displayAndGeometryEntries,
       }),
       clearBindGroup: device.createBindGroup({
         label: 'Display clear bindings',

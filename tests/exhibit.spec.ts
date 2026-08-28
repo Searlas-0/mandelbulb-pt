@@ -112,7 +112,9 @@ test('renders the exhibit, applies controls and presets, and exports a PNG', asy
 
   const canvasImage = await canvas.screenshot();
   expect([...canvasImage.subarray(0, PNG_SIGNATURE.length)]).toEqual(PNG_SIGNATURE);
-  expect(canvasImage.byteLength).toBeGreaterThan(1_000);
+  // A cleared viewport plus overlaid chrome compresses to roughly 40 KiB at
+  // this size; real fractal detail must contribute substantial image entropy.
+  expect(canvasImage.byteLength).toBeGreaterThan(50_000);
 
   const panelToggle = page.getByRole('button', { name: 'Controls', exact: true });
   if ((await panelToggle.getAttribute('aria-expanded')) !== 'true') {
@@ -183,14 +185,9 @@ test('renders the exhibit, applies controls and presets, and exports a PNG', asy
   expect(downloadPath).not.toBeNull();
   const png = await readFile(downloadPath as string);
   expect([...png.subarray(0, PNG_SIGNATURE.length)]).toEqual(PNG_SIGNATURE);
-  expect(png.byteLength).toBeGreaterThan(1_000);
+  expect(png.byteLength).toBeGreaterThan(50_000);
   await expect(saveButton).toHaveAccessibleName('Save PNG');
-  if (consoleWarnings.length > 0) {
-    test.info().annotations.push({
-      type: 'console warnings',
-      description: consoleWarnings.join('\n').slice(0, 2_000),
-    });
-  }
+  expect(consoleWarnings).toEqual([]);
   expect(consoleErrors).toEqual([]);
   expect(pageErrors).toEqual([]);
 });
@@ -198,10 +195,13 @@ test('renders the exhibit, applies controls and presets, and exports a PNG', asy
 test('resolves a deep Mandelbrot landscape through the settled reference path', async ({ page }) => {
   const pageErrors: string[] = [];
   const consoleErrors: string[] = [];
+  const consoleWarnings: string[] = [];
   page.on('pageerror', (error) => pageErrors.push(error.message));
   page.on('console', (message) => {
     if (message.type() === 'error') {
       consoleErrors.push(message.text());
+    } else if (message.type() === 'warning') {
+      consoleWarnings.push(message.text());
     }
   });
   await page.setViewportSize({ width: 320, height: 240 });
@@ -237,6 +237,7 @@ test('resolves a deep Mandelbrot landscape through the settled reference path', 
   await expect(page.locator('.lab-drawer__inspection')).not.toContainText('Tracing selected', {
     timeout: 60_000,
   });
+  expect(consoleWarnings).toEqual([]);
   expect(consoleErrors).toEqual([]);
   expect(pageErrors).toEqual([]);
 });
