@@ -13,10 +13,12 @@
 \setsansfont{TeX Gyre Heros}
 \setmainfont{TeX Gyre Heros}
 \setmathfont{Latin Modern Math}
+\setmathfont[version=bold]{Latin Modern Math}
 
 \definecolor{Ink}{HTML}{071019}
 \definecolor{Panel}{HTML}{0E1B27}
-\definecolor{PanelTwo}{HTML}{132535}
+\definecolor{PanelAlt}{HTML}{102232}
+\definecolor{PanelTop}{HTML}{162D3D}
 \definecolor{Line}{HTML}{315066}
 \definecolor{Mist}{HTML}{D7E7EE}
 \definecolor{Muted}{HTML}{9AB1BD}
@@ -30,346 +32,467 @@
 \setbeamercolor{background canvas}{bg=Ink}
 \setbeamercolor{normal text}{fg=Mist,bg=Ink}
 \setbeamercolor{structure}{fg=Teal}
-\setbeamercolor{block title}{fg=white,bg=PanelTwo}
+\setbeamercolor{block title}{fg=white,bg=PanelTop}
 \setbeamercolor{block body}{fg=Mist,bg=Panel}
 \setbeamercolor{alerted text}{fg=Gold}
 \setbeamertemplate{navigation symbols}{}
 \setbeamertemplate{blocks}[rounded][shadow=false]
-\setbeamertemplate{itemize item}{\color{Teal}$\blacktriangleright$}
-\setbeamertemplate{itemize subitem}{\color{Cyan}$\bullet$}
-
-\setbeamerfont{normal text}{size=\normalsize}
-\setbeamerfont{block title}{size=\Large,series=\bfseries}
-\setbeamerfont{block body}{size=\normalsize}
-\setbeamerfont{itemize/enumerate body}{size=\normalsize}
 
 \newlength{\outersep}
 \newlength{\gutter}
-\newlength{\colwidth}
-\setlength{\outersep}{1.55cm}
-\setlength{\gutter}{1.15cm}
-\setlength{\colwidth}{\dimexpr(\textwidth-2\outersep-2\gutter)/3\relax}
+\newlength{\panelwidth}
+\newlength{\panelheight}
+\setlength{\outersep}{1.18cm}
+\setlength{\gutter}{0.70cm}
+\setlength{\panelwidth}{\dimexpr(\textwidth-2\outersep-2\gutter)/3\relax}
+\setlength{\panelheight}{12.00cm}
 
 \newcommand{\term}[1]{\textcolor{Cyan}{\textbf{#1}}}
 \newcommand{\plain}[1]{\textcolor{Ivory}{#1}}
-\newcommand{\ColumnHeading}[2]{%
-  \begin{beamercolorbox}[wd=\linewidth,rounded=true,center]{block title}
-    \begin{minipage}[c][2.84cm][c]{\dimexpr\linewidth-0.84cm\relax}
-      \centering{\fontsize{27}{31}\selectfont\textcolor{Teal}{#1}\hspace{0.25em}\textbf{#2}}
-    \end{minipage}
-  \end{beamercolorbox}\vspace{0.35cm}%
-}
-\newcommand{\SectionLabel}[1]{%
-  \vspace{0.12cm}{\fontsize{21}{24}\selectfont\bfseries\color{Ivory}#1}\par\vspace{0.05cm}%
+\newcommand{\positive}[1]{\left(#1\right)_{+}}
+\newcommand{\dd}{\,\mathrm d}
+
+\newcommand{\ProcessStep}[3]{%
+  \begin{minipage}[c]{0.292\linewidth}
+    \centering
+    {\fontsize{15}{18}\selectfont\bfseries\textcolor{#1}{#2}}\\[-0.03cm]
+    {\fontsize{11.5}{14}\selectfont\color{Muted}#3}
+  \end{minipage}%
 }
 
-\newcommand{\HeroPanel}{%
-  \IfFileExists{hero.png}{%
-    \begin{center}
-      \includegraphics[width=\linewidth,height=7.4cm,keepaspectratio]{hero.png}
-      \par\vspace{0.06cm}{\fontsize{13}{16}\selectfont\color{Muted}Live viewport result: neutral camera-dome illumination, screen-space-refined geometry, and uninterrupted progressive accumulation.}
-    \end{center}%
-  }{%
-    \begin{beamercolorbox}[wd=\linewidth,ht=6.6cm,dp=0.8cm,center,rounded=true]{block body}
-      \vfill
-      {\fontsize{25}{29}\selectfont\bfseries\color{Ivory}HERO RENDER PLACEHOLDER}\par\vspace{0.35cm}
-      {\large Place the Classic preset capture at}\par
-      {\ttfamily\large poster/hero.png}\par\vspace{0.25cm}
-      {\normalsize\color{Muted}Recommended: 1920\,$\times$\,1080, neutral camera-dome lighting, settled geometry, and a long uninterrupted accumulation.}
-      \vfill
-    \end{beamercolorbox}%
-  }%
+\newcommand{\RowHeading}[3]{%
+  \hspace*{\outersep}%
+  \begin{beamercolorbox}[wd=\dimexpr\textwidth-2\outersep\relax,ht=0.88cm,dp=0.14cm,leftskip=0.42cm,rightskip=0.42cm,rounded=true]{block title}
+    {\fontsize{17}{20}\selectfont\bfseries\textcolor{#1}{#2}}%
+    \hfill{\fontsize{12}{15}\selectfont\color{Muted}#3}
+  \end{beamercolorbox}%
+}
+
+\newcommand{\Panel}[3]{%
+  \begin{beamercolorbox}[wd=\panelwidth,sep=0.36cm,rounded=true]{block body}
+    \begin{minipage}[t][\panelheight][t]{\dimexpr\panelwidth-0.72cm\relax}
+      \begin{minipage}[c][1.08cm][c]{\linewidth}
+        {\fontsize{16.5}{19.5}\selectfont\bfseries\textcolor{#1}{#2}}
+      \end{minipage}
+      {\fontsize{11.7}{14.1}\selectfont #3}
+    \end{minipage}
+  \end{beamercolorbox}%
+}
+
+\newcommand{\ThreePanels}[3]{%
+  \hspace*{\outersep}#1\hspace*{\gutter}#2\hspace*{\gutter}#3%
 }
 
 \begin{document}
 \begin{frame}[t]
-  \begin{beamercolorbox}[wd=\paperwidth,ht=8.0cm,dp=0.55cm,leftskip=1.55cm,rightskip=1.55cm]{block title}
-    \vspace{0.55cm}
-    {\fontsize{19}{23}\selectfont\bfseries\color{Cyan}\MakeUppercase{Interactive computational mathematics exhibit}}\par\vspace{0.18cm}
-    {\fontsize{47}{53}\selectfont\bfseries The Mandelbulb: Spherical Dynamics, Distance-Estimated Sphere Tracing,\par
-    and Monte Carlo Path Tracing}\par\vspace{0.25cm}
-    {\fontsize{21}{25}\selectfont\color{Muted}One implicit fractal, followed from a nonlinear recurrence to a visible image.}
+  \begin{beamercolorbox}[wd=\paperwidth,ht=5.75cm,dp=0.32cm,leftskip=1.40cm,rightskip=1.40cm]{block title}
+    \vspace{0.42cm}
+    {\fontsize{16}{19}\selectfont\bfseries\color{Cyan}\MakeUppercase{Interactive computational mathematics exhibit}}\par\vspace{0.10cm}
+    {\fontsize{39}{44}\selectfont\bfseries From Escape-Time Dynamics to Path-Traced Fractal Surfaces}\par\vspace{0.14cm}
+    {\fontsize{17}{21}\selectfont\color{Muted}A chronological tutorial: define Mandelbrot and Mandelbulb geometry, locate an implicit surface with distance estimates, then integrate its light transport.}
   \end{beamercolorbox}
 
-  \vspace{0.65cm}
+  \vspace{0.24cm}
   \hspace*{\outersep}%
-  \begin{minipage}[t][40.0cm][t]{\colwidth}
-    \ColumnHeading{1}{Integer Spherical Power Dynamics and Robust Coordinates of the Mandelbulb}
+  \begin{beamercolorbox}[wd=\dimexpr\textwidth-2\outersep\relax,ht=1.50cm,dp=0.20cm,center,rounded=true]{block body}
+    \ProcessStep{Teal}{I. NONLINEAR DYNAMICS}{$z_{k+1}=F(z_k)+c$ defines the set}%
+    \hspace{0.8cm}{\fontsize{25}{28}\selectfont\color{Line}$\Longrightarrow$}\hspace{0.8cm}%
+    \ProcessStep{Gold}{II. IMPLICIT GEOMETRY}{$\widehat d(\mathbf p)$ locates the first surface hit}%
+    \hspace{0.8cm}{\fontsize{25}{28}\selectfont\color{Line}$\Longrightarrow$}\hspace{0.8cm}%
+    \ProcessStep{Violet}{III. LIGHT TRANSPORT}{$L_o$ is estimated from random camera paths}%
+  \end{beamercolorbox}
 
-    \HeroPanel
-    \vspace{0.18cm}
-
-    \SectionLabel{An integer spherical power map in $\mathbb{R}^{3}$}
-    Let $\mathbf z=(x,y,z)$, $r=\lVert\mathbf z\rVert_2$, and $\varrho=\sqrt{x^2+y^2}$. For an integer $n\in\mathbb Z$, $n\ge2$, define unit-angle pairs
+  \vspace{0.28cm}
+  \RowHeading{Teal}{ROW I — MANDELBROT AND MANDELBULB ESCAPE-TIME GEOMETRY}{From a complex recurrence to a three-dimensional implicit fractal}
+  \vspace{0.13cm}
+  \ThreePanels
+  {\Panel{Teal}{1.1  The quadratic Mandelbrot set}{%
+    Each parameter $c\in\mathbb C$ generates the orbit
     \[
-      (C_\alpha,S_\alpha)=\frac{(x,y)}{\varrho},\qquad
-      (C_\beta,S_\beta)=\frac{(\varrho,z)}{r},
-      \qquad
-      C_{n\theta}+iS_{n\theta}=(C_\theta+iS_\theta)^n .
+      z_0=0,\qquad z_{k+1}=z_k^2+c .
     \]
-    At $r=0$ set $P_n(\mathbf0)=\mathbf0$; on the polar axis use the deterministic convention $(C_\alpha,S_\alpha)=(1,0)$. The \term{spherical power map} is
+    The \term{Mandelbrot set} is the bounded-parameter locus
+    \[
+      \mathcal M=\{c\in\mathbb C:\sup_{k\ge0}|z_k(c)|<\infty\}.
+    \]
+    Because $|z_k|>2$ implies escape, a finite renderer classifies $c$ after at most $K$ iterations:
+    \[
+      \mathcal M_{K}=\{c:|z_k|\le2\ \text{for every }0\le k\le K\}.
+    \]
+    \plain{Meaning.} Squaring doubles the complex angle and squares the radius; adding $c$ feeds the parameter back into the next iterate. Boundary points remain unpredictable for many iterations.
+
+    \vfill
+    \begin{center}
+    \begin{tikzpicture}[x=4.1cm,y=4.1cm,>=Latex,font=\scriptsize]
+      \fill[PanelAlt,rounded corners=2pt] (-1.70,-0.56) rectangle (0.72,0.56);
+      \draw[Line,->] (-1.62,0)--(0.64,0) node[below,text=Muted] {$\Re c$};
+      \draw[Line,->] (0,-0.49)--(0,0.49) node[left,text=Muted] {$\Im c$};
+      \fill[Teal!75!Ink]
+        plot[domain=0:360,samples=121,smooth,variable=\t]
+        ({0.5*cos(\t)-0.25*cos(2*\t)},{0.5*sin(\t)-0.25*sin(2*\t)}) -- cycle;
+      \fill[Teal!75!Ink] (-1,0) circle (0.25);
+      \fill[Teal!65!Ink] (-1.31,0) circle (0.105);
+      \draw[Ivory,line width=0.55pt]
+        plot[domain=0:360,samples=121,smooth,variable=\t]
+        ({0.5*cos(\t)-0.25*cos(2*\t)},{0.5*sin(\t)-0.25*sin(2*\t)});
+      \draw[Ivory,line width=0.55pt] (-1,0) circle (0.25);
+      \foreach \x/\y in {0.34/0.20,0.23/0.36,-0.06/0.35,-0.21/0.18}{\fill[Coral] (\x,\y) circle (0.014);}
+      \draw[Coral,->,line width=0.55pt] (0.34,0.20)--(0.23,0.36)--(-0.06,0.35)--(-0.21,0.18);
+      \node[text=Coral,anchor=west] at (0.38,0.28) {one orbit};
+      \node[text=Teal,anchor=west] at (-1.58,-0.43) {analytic core (schematic)};
+    \end{tikzpicture}
+    \end{center}
+  }}
+  {\Panel{Teal}{1.2  Exterior-distance Mandelbrot landscape}{%
+    Differentiate the recurrence with respect to its parameter. For an escaped orbit, $w_k=\partial z_k/\partial c$ gives the potential-derived exterior estimate
+    \[
+      w_0=0,\quad w_{k+1}=2z_kw_k+1,
+      \qquad
+      \widehat d_{\mathcal M}(c)=\frac{|z_K|\log|z_K|}{2|w_K|}.
+    \]
+    At chart scale $s$, turn this distance into a bounded display height:
+    \[
+      q_s(c)=-\log_2\!\left(\max\!\left\{\frac{\widehat d_{\mathcal M}(c)}{s},\epsilon\right\}\right),
+      \qquad h_s(c)=H\,S\!\left(\frac{q_s-q_0}{q_1-q_0}\right),
+    \]
+    where $S(u)=3\bar u^2-2\bar u^3$ and $\bar u=\min(1,\max(0,u))$.
+
+    \plain{Important distinction.} The landscape is the artificial graph
+    $\Gamma_s=\{(\Re c,\Im c,h_s(c)):c\in\mathbb C\}$, not the Mandelbrot set itself. The logarithm makes many orders of boundary distance legible.
+
+    \vfill
+    \begin{center}
+    \begin{tikzpicture}[x={(0.72cm,-0.12cm)},y={(0.38cm,0.21cm)},z={(0cm,0.50cm)},>=Latex,font=\scriptsize]
+      \fill[PanelAlt] (-6,-3,0)--(6,-3,0)--(6,3,0)--(-6,3,0)--cycle;
+      \foreach \yy in {-3,-2,...,3}{\draw[Line,opacity=.50] (-6,\yy,0)--(6,\yy,0);}
+      \foreach \xx in {-6,-4,...,6}{\draw[Line,opacity=.50] (\xx,-3,0)--(\xx,3,0);}
+      \foreach \zz/\sc/\op in {0.35/1.42/.20,0.80/1.25/.30,1.25/1.08/.42,1.70/.92/.58,2.15/.76/.78}{
+        \begin{scope}[shift={(0,0,\zz)},scale=\sc]
+          \draw[Teal,opacity=\op,line width=1.0pt]
+            plot[domain=0:360,samples=80,smooth,variable=\t]
+            ({1.9*(0.5*cos(\t)-0.25*cos(2*\t))},{1.9*(0.5*sin(\t)-0.25*sin(2*\t))},0);
+          \draw[Teal,opacity=\op,line width=1.0pt] (-1.9,0,0) circle (0.475cm);
+        \end{scope}
+      }
+      \draw[Gold,very thick,->] (-4.9,-2.2,0)--(-4.9,-2.2,2.7) node[above,text=Gold] {$h_s$};
+      \draw[Cyan,very thick,->] (-4.9,-2.2,0)--(5.5,-2.2,0) node[right,text=Cyan] {$\Re c$};
+      \draw[Violet,very thick,->] (-4.9,-2.2,0)--(-4.9,2.7,0) node[above,text=Violet] {$\Im c$};
+      \node[text=Muted] at (3.7,1.8,2.25) {schematic log-distance contours};
+    \end{tikzpicture}
+    \end{center}
+  }}
+  {\Panel{Teal}{1.3  The Mandelbulb: spherical power dynamics}{%
+    Write $\mathbf z\in\mathbb R^3$ in spherical coordinates
+    \[
+      \mathbf z=r(\sin\theta\cos\varphi,\sin\theta\sin\varphi,\cos\theta).
+    \]
+    The degree-$n$ spherical power map is
     \[
       P_n(\mathbf z)=r^n
       \begin{pmatrix}
-        C_{n\beta}C_{n\alpha}\\
-        C_{n\beta}S_{n\alpha}\\
-        S_{n\beta}
-      \end{pmatrix}.
+        \sin(n\theta)\cos(n\varphi)\\
+        \sin(n\theta)\sin(n\varphi)\\
+        \cos(n\theta)
+      \end{pmatrix},
+      \quad
+      \mathbf z_0=\mathbf0,\quad \mathbf z_{k+1}=P_n(\mathbf z_k)+\mathbf c.
     \]
-    Integer powers permit $r^n$ and both multiple-angle pairs to be evaluated by repeated squaring and multiplication. This avoids a non-integer transcendental power inside the orbit. The construction is still not ordinary exponentiation in a canonical complex algebra.
+    Hence the \term{degree-}$n$ \term{Mandelbulb} is
+    \[
+      \mathcal B_n=\{\mathbf c\in\mathbb R^3:\sup_{k\ge0}\|\mathbf z_k(\mathbf c)\|_2<\infty\}.
+    \]
+    It is a deliberately chosen three-dimensional analogue—not a unique extension of complex multiplication. The demo uses $n=8$ by default; deep chart coordinates use dyadics $x=m2^e$ and exponent-normalized floating-point expansions.
 
-    \SectionLabel{Escape-time dynamics}
-    Each candidate point $\mathbf c\in\mathbb R^3$ parameterizes an orbit:
-    \[
-      \mathbf z_0=\mathbf 0,\qquad
-      \mathbf z_{k+1}=P_n(\mathbf z_k)+\mathbf c,
-      \qquad
-      \mathcal M_n=\left\{\mathbf c:\sup_{k\ge0}\lVert\mathbf z_k\rVert_2<\infty\right\}.
-    \]
-    \plain{In simple terms:} repeatedly stretch, twist, and translate. Bounded orbits belong to the ideal set; escaping orbits lie outside it. A live renderer truncates the definition using $K$ iterations and bailout radius $R_b$:
-    \[
-      \lVert\mathbf z_k\rVert_2>R_b\Rightarrow\text{escaped},
-      \qquad k=0,\ldots,K-1.
-    \]
-
-    \SectionLabel{High--low coordinates retain small displacements}
-    A unit-scale $32$-bit coordinate eventually loses a sufficiently small camera displacement. The robust path stores each scalar as an unevaluated pair
-    \[
-      x\approx x_{\mathrm h}+x_{\mathrm l},\qquad
-      x_{\mathrm h}=\operatorname{fl}_{32}(x),\qquad
-      x_{\mathrm l}=\operatorname{fl}_{32}(x-x_{\mathrm h}).
-    \]
-    TwoSum-style addition and split-product multiplication renormalize the high and low terms after every integer-power operation:
-    \[
-      \operatorname{TwoSum}(a,b)=(s,e),\qquad a+b=s+e,
-      \qquad |e|\ll|s|.
-    \]
-    This is compensated high--low arithmetic rather than native $64$-bit WGSL. It postpones coordinate collapse during close inspection while camera-relative ray coordinates remain ordinary local $32$-bit values.
-
+    \vfill
     \begin{center}
-    \begin{tikzpicture}[x=1cm,y=0.52cm,>=Latex,font=\small]
-      \draw[Line,line width=1.2pt] (-0.5,0) -- (10.2,0);
-      \draw[Line,line width=1.2pt] (0,-0.5) -- (0,5.2);
-      \draw[Line,line width=1.2pt] (0,0) -- (7.0,3.5);
-      \draw[Teal,line width=1.5pt,->] (0,0) -- (4.8,2.4)
-        node[midway,above left,text=Ivory] {$r$};
-      \draw[Cyan,line width=1.3pt,->] (1.8,0) arc[start angle=0,end angle=26.6,radius=1.8];
-      \node[Cyan] at (2.55,0.62) {$\alpha$};
-      \draw[Violet,line width=1.3pt,->] (3.0,1.5) arc[start angle=206.6,end angle=232,radius=1.1];
-      \node[Violet] at (2.18,1.73) {$\beta$};
-      \fill[Ivory] (4.8,2.4) circle (0.11);
-      \node[anchor=west,text=Mist] at (5.05,2.55) {$\mathbf z$};
-      \draw[Coral,line width=1.5pt,->] (10.8,2.3) -- (13.6,2.3)
-        node[midway,above,text=Gold] {$P_n$};
-      \draw[Line,line width=1.2pt] (14.4,0) -- (24.7,0);
-      \draw[Line,line width=1.2pt] (14.9,-0.5) -- (14.9,5.2);
-      \draw[Teal,line width=1.5pt,->] (14.9,0) -- (22.3,3.7)
-        node[midway,above left,text=Ivory] {$r^n$};
-      \draw[Cyan,line width=1.3pt,->] (17.1,0) arc[start angle=0,end angle=26.6,radius=2.2];
-      \node[Cyan] at (18.0,0.75) {$n\alpha$};
-      \node[Violet] at (21.1,3.45) {$n\beta$};
-      \fill[Ivory] (22.3,3.7) circle (0.11);
-      \node[anchor=west,text=Mist] at (22.55,3.82) {$P_n(\mathbf z)$};
-      \node[anchor=west,text=Muted] at (0,-1.05) {Integer multiple-angle pairs and $r^n$ are formed by robust products.};
-    \end{tikzpicture}
+      \IfFileExists{hero.png}{%
+        \includegraphics[width=0.92\linewidth,height=4.45cm,keepaspectratio,trim=540 0 540 0,clip]{hero.png}%
+      }{%
+        \begin{tikzpicture}[scale=.72]
+          \fill[PanelAlt,rounded corners=3pt] (-7,-2.7) rectangle (7,2.7);
+          \foreach \a/\r in {0/2.4,45/1.8,90/2.1,135/1.8}{
+            \draw[Teal!70,line width=2.4pt,rotate=\a] (0,0) circle (\r);
+          }
+          \node[text=Ivory] at (0,0) {Mandelbulb capture};
+        \end{tikzpicture}%
+      }
+      \par\vspace{-0.05cm}{\fontsize{9.8}{12}\selectfont\color{Muted}Demo capture: a camera ray sees only the first visible sheet of the implicit boundary.}
     \end{center}
-  \end{minipage}%
-  \hspace*{\gutter}%
-  \begin{minipage}[t][40.0cm][t]{\colwidth}
-    \ColumnHeading{2}{Exterior Distance Estimation, Screen-Space Sphere Tracing, and Visible Geometry}
+  }}
 
-    \SectionLabel{Exact signed distance versus an exterior estimate}
-    For boundary $\partial\mathcal M_n$, an ideal \term{signed-distance field} is
+  \vspace{0.26cm}
+  \RowHeading{Gold}{ROW II — EXTERIOR DISTANCE ESTIMATION, SDFs, AND SPHERE TRACING}{From an orbit computation to a stable first intersection}
+  \vspace{0.13cm}
+  \ThreePanels
+  {\Panel{Gold}{2.1  Exact signed distance versus a fractal DE}{%
+    For a solid $\Omega$ with boundary $\partial\Omega$, the exact \term{signed-distance function} is
     \[
-      s(\mathbf p)=\sigma(\mathbf p)
-      \inf_{\mathbf q\in\partial\mathcal M_n}\lVert\mathbf p-\mathbf q\rVert_2,
-      \qquad
-      \sigma(\mathbf p)\in\{-1,+1\}.
+      s_\Omega(\mathbf p)=
+      \begin{cases}
+        -\inf_{\mathbf q\in\partial\Omega}\|\mathbf p-\mathbf q\|_2,&\mathbf p\in\Omega,\\
+        +\inf_{\mathbf q\in\partial\Omega}\|\mathbf p-\mathbf q\|_2,&\mathbf p\notin\Omega.
+      \end{cases}
+      \qquad \|\nabla s_\Omega\|_2=1\ \text{a.e.}
     \]
-    The Mandelbulb has no convenient exact SDF. Instead, propagate a radial derivative surrogate beside the escape orbit,
+    The Mandelbulb has no convenient exact SDF. Starting with $\mathbf z_0=\mathbf p$ and $d_0=1$, propagate
     \[
-      \mathbf z_1=\mathbf p,\quad d_{r,1}=1,\qquad
-      d_{r,k+1}=n\,r_k^{\,n-1}d_{r,k}+1,
+      r_k=\|\mathbf z_k\|_2,\qquad
+      d_{k+1}=n r_k^{n-1}d_k+1,
     \]
-    and, after escape, use the \term{exterior distance estimate}
+    beside the escape orbit. Once $r_K>R_b$, use
     \[
-      \widehat d(\mathbf p)\approx
-      \frac{1}{2}\,\frac{r_k\ln r_k}{d_{r,k}}.
+      \widehat d_{\mathcal B}(\mathbf p)
+      =\frac12\frac{r_K\log r_K}{d_K}.
     \]
-    \begin{beamercolorbox}[wd=\linewidth,sep=0.34cm,rounded=true]{block title}
-      \textcolor{Gold}{\textbf{Accuracy note.}}
-      $\widehat d$ is positive outside, but it is neither an exact signed distance nor a proven lower bound. A safety factor $0<\eta<1$ reduces overshoot without making the step rigorous.
+    \begin{beamercolorbox}[wd=\linewidth,sep=0.22cm,rounded=true]{block title}
+      {\fontsize{10.6}{13}\selectfont\textcolor{Gold}{\textbf{Mathematical status.}}
+      $\widehat d_{\mathcal B}$ is an exterior estimate: it is positive after escape, but is not a signed distance and is not guaranteed to be a conservative lower bound.}
     \end{beamercolorbox}
 
-    \SectionLabel{Sphere tracing with a screen-space stopping scale}
-    For a unit camera ray $\mathbf x(t)=\mathbf o+t\widehat{\mathbf v}$, advance by
-    \[
-      t_{i+1}=t_i+\eta\,\widehat d\!\left(\mathbf x(t_i)\right).
-    \]
-    A fixed world-space tolerance becomes visibly coarse when the camera approaches the surface. If the vertical field of view is $\phi_y$ and the render height is $H$, one pixel spans approximately
-    \[
-      \Delta_{\rm px}(t)=\frac{2t\tan(\phi_y/2)}{H},\qquad
-      \varepsilon_h(t)=\max\!\left(\varepsilon_{\rm num},
-      \min\{\varepsilon_{\rm user},\tfrac14\Delta_{\rm px}(t)\}\right),
-      \qquad \varepsilon_n(t)=2\varepsilon_h(t).
-    \]
-    Report a hit when $\widehat d(\mathbf x_i)<\varepsilon_h(t_i)$. During motion a smaller image and restricted orbit/step budgets keep interaction responsive; once the camera rests, the full pixel grid and larger budgets sharpen geometry to the displayed scale.
-
+    \vfill
     \begin{center}
-    \begin{tikzpicture}[x=1cm,y=0.82cm,scale=0.92,transform shape,>=Latex,font=\small]
-      \fill[PanelTwo] (0,-0.2) rectangle (25.4,8.8);
-      \fill[Ivory] (0.9,1.5) circle (0.12) node[below,text=Mist] {camera};
-      \draw[Line,line width=1.4pt,->] (1.0,1.56) -- (23.8,7.35)
-        node[pos=0.18,below,text=Muted] {$\mathbf x(t)$};
-      \draw[Coral,line width=1.5pt] (3.0,0.7) -- (3.0,2.9);
-      \node[text=Coral,anchor=west] at (3.25,0.82) {one pixel};
-      \draw[Teal,line width=2.0pt]
-        (19.1,0.2) .. controls (18.1,1.8) and (21.4,2.9) .. (19.9,4.6)
-        .. controls (18.7,6.0) and (22.4,7.0) .. (20.6,8.6);
-      \fill[Teal,opacity=0.10]
-        (19.1,0.2) .. controls (18.1,1.8) and (21.4,2.9) .. (19.9,4.6)
-        .. controls (18.7,6.0) and (22.4,7.0) .. (20.6,8.6)
-        -- (25.4,8.8) -- (25.4,-0.2) -- cycle;
-      \foreach \x/\y/\r in {5.0/2.54/2.05,10.0/3.81/1.45,14.0/4.83/0.90,17.0/5.59/0.42,18.55/5.98/0.17}{
-        \draw[Cyan!75,line width=1.05pt] (\x,\y) circle (\r);
-        \fill[Ivory] (\x,\y) circle (0.09);
-      }
-      \fill[Coral] (18.7,6.02) circle (0.13);
-      \draw[Gold,line width=1.5pt,->] (18.7,6.02) -- (16.7,8.0)
-        node[above,text=Gold] {$\widehat{\mathbf n}$};
-      \node[text=Cyan] at (8.0,7.6) {$\widehat d$ shrinks near the first visible hit};
-      \draw[Cyan,->] (11.0,7.25) -- (13.9,5.8);
-      \node[anchor=west,text=Gold] at (19.2,5.6) {$\widehat d<\varepsilon_h(t)$};
+    \begin{tikzpicture}[x=1cm,y=1cm,>=Latex,font=\scriptsize]
+      \fill[PanelAlt,rounded corners=2pt] (0,0) rectangle (22.7,2.45);
+      \fill[Teal!25!PanelAlt] (15.1,0) .. controls (13.8,.55) and (16.4,1.05) .. (14.8,1.55)
+        .. controls (13.8,1.9) and (15.3,2.2) .. (14.6,2.45) -- (22.7,2.45)--(22.7,0)--cycle;
+      \draw[Teal,very thick] (15.1,0) .. controls (13.8,.55) and (16.4,1.05) .. (14.8,1.55)
+        .. controls (13.8,1.9) and (15.3,2.2) .. (14.6,2.45);
+      \fill[Ivory] (5.0,1.15) circle (.10) node[below,text=Mist] {$\mathbf p$};
+      \draw[Gold,very thick,<->] (5.15,1.15)--(14.52,1.39) node[midway,above,text=Gold] {$\operatorname{dist}(\mathbf p,\partial\Omega)$};
+      \draw[Coral,dashed,thick,<->] (5.0,.53)--(11.8,.53) node[midway,below,text=Coral] {orbit-derived estimate};
+      \node[text=Muted] at (18.9,.55) {$\Omega$};
+      \node[text=Teal] at (17.8,2.0) {$\partial\Omega$};
     \end{tikzpicture}
     \end{center}
-
-    \SectionLabel{Only the camera-visible surface enters the G-buffer}
-    For image coordinate $\mathbf u$, store the first accepted intersection---not the entire fractal volume:
+  }}
+  {\Panel{Gold}{2.2  Sphere tracing at a projected-pixel scale}{%
+    A camera ray is $\mathbf x(t)=\mathbf o+t\widehat{\mathbf v}$. Starting at $t_0=0$, \term{sphere tracing} advances by the local estimate:
     \[
-      G(\mathbf u)=
-      \begin{cases}
-        (\mathbf p_*,\widehat{\mathbf n}_*,\rho_*,t_*),&t_*=\min\{t:\widehat d(\mathbf x(t))<\varepsilon_h(t)\},\\
-        \varnothing,&\text{the primary ray misses}.
-      \end{cases}
+      \Delta_i=\min\!\left\{\eta\widehat d(\mathbf x_i),\Delta_{\max}\right\},
+      \quad t_{i+1}=t_i+\Delta_i,
+      \quad 0<\eta<1.
     \]
-    The normal is reconstructed at the same projected scale using four tetrahedral samples,
+    A world-space tolerance would become visibly coarse during a deep zoom. For image height $H_{\rm px}$ and vertical field of view $\phi_y$, one pixel subtends approximately
     \[
-      \widehat{\mathbf n}(\mathbf p)=\operatorname{normalize}\!\left(
-      \sum_{j=0}^{3}\mathbf k_j\widehat d(\mathbf p+\varepsilon_n\mathbf k_j)\right),
-      \quad \mathbf k_j\in\{(1,-1,-1),(-1,-1,1),(-1,1,-1),(1,1,1)\}.
+      \Delta_{\rm px}(t)=\frac{2t\tan(\phi_y/2)}{H_{\rm px}},
+      \qquad
+      \varepsilon_h(t)=\max\{\varepsilon_{\rm num},\kappa\Delta_{\rm px}(t)\}.
     \]
-    Progressive light transport starts from these visible texels; secondary rays are generated only from hits reached by those camera paths.
-  \end{minipage}%
-  \hspace*{\gutter}%
-  \begin{minipage}[t][40.0cm][t]{\colwidth}
-    \ColumnHeading{3}{Camera-Dome Illumination and Monte Carlo Path Tracing of the Rendering Equation}
+    Accept a candidate when $\widehat d(\mathbf x_i)<\varepsilon_h(t_i)$. Retain the last outside interval and apply 6--8 secant/bisection refinements so the displayed hit converges to the current pixel footprint.
 
-    \SectionLabel{Light transport as an integral equation}
-    At a surface point $\mathbf x$, outgoing radiance satisfies
+    \plain{Meaning.} Large empty regions take large steps; only the final visible neighbourhood receives fine geometric work.
+
+    \vfill
+    \begin{center}
+    \begin{tikzpicture}[x=1cm,y=.78cm,>=Latex,font=\scriptsize]
+      \fill[PanelAlt,rounded corners=2pt] (0,0) rectangle (22.7,4.0);
+      \fill[Ivory] (1.0,1.0) circle (.11) node[below,text=Mist] {camera};
+      \draw[Line,very thick,->] (1.1,1.03)--(21.3,3.25) node[pos=.18,below,text=Muted] {$\mathbf x(t)$};
+      \draw[Teal,very thick] (18.0,0)--(17.2,.8)--(18.3,1.5)--(17.45,2.3)--(18.2,3.05)--(17.85,4.0);
+      \fill[Teal,opacity=.10] (18.0,0)--(17.2,.8)--(18.3,1.5)--(17.45,2.3)--(18.2,3.05)--(17.85,4)--(22.7,4)--(22.7,0)--cycle;
+      \foreach \x/\y/\r in {4.0/1.32/1.75,8.9/1.87/1.16,13.0/2.32/.67,15.5/2.60/.30,16.8/2.75/.13}{
+        \draw[Cyan!78,line width=.8pt] (\x,\y) circle (\r);
+        \fill[Ivory] (\x,\y) circle (.07);
+      }
+      \fill[Coral] (17.28,2.82) circle (.11);
+      \draw[Gold,<->,thick] (16.82,3.38)--(17.27,3.43) node[midway,above,text=Gold] {$\varepsilon_h$};
+      \node[text=Cyan] at (8.5,3.55) {$\Delta_i\approx\eta\widehat d_i$};
+    \end{tikzpicture}
+    \end{center}
+  }}
+  {\Panel{Gold}{2.3  Normals, visible geometry, and collision}{%
+    At the accepted hit $\mathbf p_*$, estimate the gradient with four tetrahedral offsets
+    \[
+      \mathbf g_\epsilon(\mathbf p_*)=
+      \frac{1}{4\epsilon}\sum_{j=0}^{3}\mathbf k_j
+      \widehat d(\mathbf p_*+\epsilon\mathbf k_j),
+      \qquad
+      \widehat{\mathbf n}=\frac{\mathbf g_\epsilon}{\|\mathbf g_\epsilon\|_2},
+    \]
+    where $\mathbf k_j\in\{(1,-1,-1),(-1,-1,1),(-1,1,-1),(1,1,1)\}$. Choose $\epsilon$ from the same projected-pixel scale as the hit tolerance.
+
+    The primary pass stores only the nearest camera-visible sample
+    \[
+      G(\mathbf u)=\bigl(\mathbf p_*,\widehat{\mathbf n}_*,\rho_*,t_*\bigr),
+      \qquad
+      t_*=\inf\{t\ge0:\widehat d(\mathbf x(t))<\varepsilon_h(t)\}.
+    \]
+    Every later shadow or bounce ray performs its own sphere trace; no dense fractal mesh is constructed.
+
+    For explorer scale $s$, set collision radius $r_c=\kappa_cs$ and speed $v_{\max}=\kappa_vs$. Remove only inward motion:
+    \[
+      \mathbf v_{\rm slide}=\mathbf v-\min(\mathbf v\!\cdot\!\widehat{\mathbf n},0)\widehat{\mathbf n}.
+    \]
+    Thus navigation slows at small scales and glides along a resolved wall instead of crossing it.
+
+    \vfill
+    \begin{center}
+    \begin{tikzpicture}[x=1cm,y=1cm,>=Latex,font=\scriptsize]
+      \fill[PanelAlt,rounded corners=2pt] (0,0) rectangle (22.7,2.65);
+      \draw[Teal,very thick] (0.4,.3) .. controls (4.2,2.1) and (7.0,.1) .. (10.2,1.0)
+        .. controls (14.0,2.1) and (17.3,.1) .. (22.3,1.5);
+      \fill[Coral] (10.2,1.0) circle (.10);
+      \draw[Ivory,very thick,->] (10.2,1.0)--(9.5,2.38) node[above,text=Ivory] {$\widehat{\mathbf n}$};
+      \draw[Coral,very thick,->] (6.3,2.25)--(10.05,1.08) node[pos=.35,above,text=Coral] {$\mathbf v$};
+      \draw[Gold,very thick,->] (10.2,1.0)--(13.5,1.82) node[above,text=Gold] {$\mathbf v_{\rm slide}$};
+      \draw[Cyan,dashed,thick] (10.2,1.0) circle (.55);
+      \node[text=Cyan] at (11.2,.32) {$r_c\propto s$};
+    \end{tikzpicture}
+    \end{center}
+  }}
+
+  \vspace{0.26cm}
+  \RowHeading{Violet}{ROW III — MONTE CARLO PATH TRACING OF THE RENDERING EQUATION}{From the first hit to a progressively converged radiance estimate}
+  \vspace{0.13cm}
+  \ThreePanels
+  {\Panel{Violet}{3.1  Rendering equation and a physical surface model}{%
+    At surface point $\mathbf x$, outgoing radiance in direction $\omega_o$ satisfies Kajiya's rendering equation
     \[
       L_o(\mathbf x,\omega_o)=L_e(\mathbf x,\omega_o)+
       \int_{\Omega^+(\mathbf n)}
       f_r(\mathbf x,\omega_i,\omega_o)L_i(\mathbf x,\omega_i)
-      (\mathbf n\!\cdot\!\omega_i)_+\,\mathrm d\omega_i.
+      \positive{\mathbf n\cdot\omega_i}\dd\omega_i .
     \]
-    Here $f_r$ is the BRDF and $(a)_+=\max(a,0)$. Monte Carlo integration replaces the continuum of incident directions by $\omega_j\sim p(\omega)$:
+    A curated dielectric uses a diffuse plus GGX microfacet BRDF:
     \[
-      \widehat L_o=L_e+\frac{1}{N}\sum_{j=1}^{N}
-      \frac{f_r(\omega_j)L_i(\omega_j)(\mathbf n\!\cdot\!\omega_j)_+}{p(\omega_j)}.
+      f_r=\frac{(1-m)\rho}{\pi}+
+      \frac{D_{\rm GGX}(\mathbf h)G_{\rm Smith}F_{\rm Schlick}}
+      {4\positive{\mathbf n\cdot\omega_i}\positive{\mathbf n\cdot\omega_o}},
     \]
-    \plain{In simple terms:} follow representative light paths and divide by their sampling probability.
+    \[
+      D_{\rm GGX}=\frac{\alpha^2}{\pi[(\mathbf n\!\cdot\!\mathbf h)^2(\alpha^2-1)+1]^2},
+      \qquad
+      F_{\rm Schlick}=F_0+(1-F_0)(1-\omega_i\!\cdot\!\mathbf h)^5.
+    \]
+    Here $\rho$ is base colour, $m$ metallicity, $\alpha$ roughness, and $F_0\approx0.04$ for rock-like dielectrics. Geometry determines where a path lands; the BRDF determines how radiance changes there.
 
-    \SectionLabel{A neutral diffuse hemisphere follows the camera}
-    Let $\widehat{\mathbf f}$ be the camera's forward axis and $\mathbf a=-\widehat{\mathbf f}$ point from the subject toward a large dome behind the camera. Give that hemisphere constant, achromatic radiance
-    \[
-      L_D(\omega)=D\,\mathbf1\;\mathbb1[\mathbf a\!\cdot\!\omega>0].
-    \]
-    For a Lambertian surface $f_r=\rho/\pi$, its cosine convolution has a closed form:
-    \[
-      L_{\rm dome}(\mathbf n)=\frac{\rho D}{\pi}
-      \int_{\Omega^+(\mathbf n)}\!\mathbb1[\mathbf a\!\cdot\!\omega>0]
-      (\mathbf n\!\cdot\!\omega)\,\mathrm d\omega
-      =\frac{\rho D}{2}\left(1+\mathbf n\!\cdot\!\mathbf a\right).
-    \]
-    This broad term is evaluated analytically and without a binary visibility ray. It therefore introduces no cast shadow, no direct-light sampling noise, and no world-fixed dark side; orbiting the camera rotates $\mathbf a$ with the view.
-
-    \SectionLabel{Sampled indirect transport preserves crevice structure}
-    The shadow-free dome does not remove geometric occlusion from bounced paths. With cosine-weighted diffuse sampling,
-    \[
-      p(\omega)=\frac{(\mathbf n\!\cdot\!\omega)_+}{\pi},\qquad
-      \frac{f_r(\omega)L_i(\omega)(\mathbf n\!\cdot\!\omega)_+}{p(\omega)}=\rho L_i,
-      \qquad T_{j+1}=T_j\rho_j.
-    \]
-    A secondary direction is marched to its nearest surface, then continued again. Narrow crevices therefore receive less escaped environment light while retaining multi-bounce colour. The live estimator truncates at $B\in\{1,2,3\}$; an unescaped tail contributes zero---a deliberate depth-versus-cost tradeoff.
-
+    \vfill
     \begin{center}
-    \begin{tikzpicture}[x=1cm,y=0.84cm,>=Latex,font=\small]
-      \fill[PanelTwo] (0,0) rectangle (25.4,7.4);
-      \fill[Cyan,opacity=0.07] (5.0,0.8) arc[start angle=-90,end angle=-270,radius=2.9] -- (5.0,3.7) -- cycle;
-      \draw[Cyan,line width=3pt,opacity=0.72] (5.0,0.8) arc[start angle=-90,end angle=-270,radius=2.9];
-      \node[text=Cyan,align=center] at (2.5,0.7) {neutral dome\\moves with camera};
-      \fill[Ivory] (5.0,3.7) circle (0.15) node[below,text=Mist] {camera};
-      \draw[Ivory,line width=1.3pt,->] (5.0,6.8) -- (1.2,6.8)
-        node[midway,above,text=Ivory] {$\mathbf a=-\widehat{\mathbf f}$};
-      \draw[Teal,line width=2pt]
-        (11.0,0.2) .. controls (12.0,1.3) and (9.8,2.2) .. (11.1,3.1)
-        .. controls (13.0,4.1) and (10.7,5.0) .. (12.0,7.2);
-      \draw[Teal,line width=2pt]
-        (18.1,0.2) .. controls (16.4,1.4) and (18.9,2.5) .. (17.0,3.65)
-        .. controls (15.6,4.7) and (18.1,5.7) .. (16.8,7.2);
-      \draw[Cyan,line width=2pt,->] (5.2,3.68) -- (10.83,3.12)
-        node[midway,below,text=Cyan] {visible primary};
-      \fill[Coral] (10.9,3.1) circle (0.13);
-      \draw[Gold,line width=2pt,->] (10.78,3.22) -- (3.2,5.1)
-        node[pos=0.46,above,text=Gold] {analytic dome irradiance};
-      \draw[Violet,line width=2pt,->] (11.02,3.17) -- (16.86,3.62)
-        node[midway,below,text=Violet] {indirect bounce};
-      \fill[Coral] (16.93,3.64) circle (0.13);
-      \draw[Violet,line width=2pt,->] (16.9,3.78) -- (12.25,5.25)
-        node[midway,above,text=Violet] {crevice transport};
-      \draw[Ivory,line width=1.35pt,->] (10.9,3.1) -- (9.5,5.15)
-        node[above,text=Ivory] {$\mathbf n_1$};
-      \draw[Ivory,line width=1.35pt,->] (16.93,3.64) -- (19.0,5.25)
-        node[above,text=Ivory] {$\mathbf n_2$};
-      \node[anchor=west,text=Muted] at (8.4,6.75) {$T_0=1$};
-      \node[anchor=west,text=Muted] at (14.3,6.75) {$T_1=\rho_1$};
-      \node[anchor=west,text=Muted] at (19.4,6.75) {$T_2=\rho_1\rho_2$};
+    \begin{tikzpicture}[x=1cm,y=1cm,>=Latex,font=\scriptsize]
+      \fill[PanelAlt,rounded corners=2pt] (0,0) rectangle (22.7,3.10);
+      \draw[Teal,very thick] (.5,.45) .. controls (6.0,1.35) and (10.0,.1) .. (15.2,.75) .. controls (18.2,1.2) and (20.3,.4) .. (22.2,.8);
+      \fill[Coral] (12.0,.55) circle (.11);
+      \draw[Ivory,very thick,->] (12.0,.55)--(11.7,2.75) node[above,text=Ivory] {$\mathbf n$};
+      \draw[Cyan,very thick,->] (5.5,2.72)--(11.88,.65) node[pos=.38,above,text=Cyan] {$\omega_i$};
+      \draw[Gold,very thick,->] (12.08,.65)--(18.5,2.62) node[above,text=Gold] {$\omega_o$};
+      \draw[Violet,thick,->] (12.0,.55)--(15.4,2.75) node[above,text=Violet] {$\mathbf h$};
+      \draw[Line,dashed] (12.0,.55)--(5.5,2.72);
+      \node[text=Muted] at (3.1,.55) {microfacet reflection};
     \end{tikzpicture}
     \end{center}
-
-    \SectionLabel{Progressive accumulation has no sample cap}
-    Each new path sample updates the per-pixel mean online:
+  }}
+  {\Panel{Violet}{3.2  Sampling paths: NEE, MIS, and Russian roulette}{%
+    Monte Carlo integration draws directions $\omega_j\sim p(\omega)$:
     \[
-      \overline L_N=\overline L_{N-1}+\frac{L^{(N)}-\overline L_{N-1}}{N},
-      \qquad N=1,2,\ldots,\qquad
-      \operatorname{RMSE}(\overline L_N)\propto N^{-1/2}.
+      \widehat L_o=L_e+\frac1N\sum_{j=1}^{N}
+      \frac{f_r(\omega_j)L_i(\omega_j)\positive{\mathbf n\cdot\omega_j}}
+      {p(\omega_j)},
+      \qquad \mathbb E[\widehat L_o]=L_o
+      \quad\text{for exact geometry and complete transport.}
     \]
-    For fixed geometry and radiance, $N\to\infty$ and quadrupling $N$ roughly halves RMS noise. Exposure only remaps the display; a geometry or radiance edit restarts at $N=0$.
-  \end{minipage}
+    \term{Next-event estimation} samples the broad dome directly while BRDF sampling continues the path. Combine the two proposals with the one-sample power heuristic
+    \[
+      w_i=\frac{p_i^2}{p_{\rm light}^2+p_{\rm BRDF}^2}.
+    \]
+    A shadow ray supplies visibility $V\in\{0,1\}$, giving
+    $C_{\rm NEE}=w_{\rm light}Vf_rL_D\positive{\mathbf n\cdot\omega}/p_{\rm light}$;
+    thus the dome is soft but physically occluded. Path throughput evolves as
+    \[
+      \boldsymbol\beta_{k+1}=\boldsymbol\beta_k
+      \frac{f_r(\omega_k)\positive{\mathbf n_k\cdot\omega_k}}{p(\omega_k)}.
+    \]
+    After several bounces, survive with probability
+    $q=\min(0.95,\max\{0.05,\|\boldsymbol\beta\|_\infty\})$ and set
+    $\boldsymbol\beta\leftarrow\boldsymbol\beta/q$; otherwise terminate. \term{Russian roulette} reduces work without bias. Every segment finds its next vertex with the Row II DE; finite precision, DE error, and a hard bounce limit remain implementation approximations.
 
-  \vspace{3.00cm}
+    \vfill
+    \begin{center}
+    \begin{tikzpicture}[x=1cm,y=.64cm,>=Latex,font=\scriptsize]
+      \fill[PanelAlt,rounded corners=2pt] (0,0) rectangle (22.7,3.00);
+      \fill[Cyan,opacity=.09] (1.2,.30) arc[start angle=-90,end angle=90,radius=2.25]--cycle;
+      \draw[Cyan,very thick] (1.2,.30) arc[start angle=-90,end angle=90,radius=2.25];
+      \node[text=Cyan] at (2.0,2.68) {camera dome};
+      \fill[Ivory] (5.5,1.48) circle (.11) node[below,text=Mist] {camera};
+      \draw[Teal,very thick] (10.3,.1)--(10.8,1.0)--(10.1,1.9)--(11.0,2.9);
+      \draw[Teal,very thick] (17.0,.1)--(16.2,.9)--(17.2,1.6)--(16.3,2.3)--(16.8,2.9);
+      \draw[Ivory,very thick,->] (5.6,1.48)--(10.25,1.72) node[midway,above,text=Ivory] {primary};
+      \fill[Coral] (10.25,1.72) circle (.10);
+      \draw[Gold,very thick,->] (10.2,1.82)--(3.6,2.22) node[midway,above,text=Gold] {NEE};
+      \draw[Violet,very thick,->] (10.35,1.75)--(16.62,1.22) node[midway,above,text=Violet] {BRDF sample};
+      \fill[Coral] (16.62,1.22) circle (.10);
+      \draw[Violet,very thick,->] (16.65,1.32)--(20.8,2.55) node[midway,above,text=Violet] {escape};
+    \end{tikzpicture}
+    \end{center}
+  }}
+  {\Panel{Violet}{3.3  Camera-following light and infinite accumulation}{%
+    Let $\widehat{\mathbf f}_{\rm cam}$ be camera forward and $\mathbf a=-\widehat{\mathbf f}_{\rm cam}$ point from the subject toward a large dome behind the camera. A smooth environment model is
+    \[
+      L_D(\omega)=L_{\rm fill}+D\,\positive{\mathbf a\cdot\omega}^{\gamma},
+      \qquad 0<\gamma\lesssim2.
+    \]
+    Its large angular support produces broad highlights; rotating $\mathbf a$ with the camera keeps the viewed side readable. Visibility remains a traced geometric test, so cavities retain contact and crevice shading.
+
+    While camera, scene, and radiance state are fixed, update each raw per-pixel mean online:
+    \[
+      \overline{\mathbf L}_{N}=\overline{\mathbf L}_{N-1}+
+      \frac{\mathbf L^{(N)}-\overline{\mathbf L}_{N-1}}{N},
+      \qquad N=1,2,\ldots,\qquad
+      \operatorname{RMSE}\propto N^{-1/2}.
+    \]
+    There is \term{no application sample cap}: compensated accumulation continues for as long as the camera rests. Direct, diffuse, and specular estimates remain separate diagnostic buffers.
+
+    The clean display applies a variance-guided edge-aware filter
+    \[
+      \widetilde{\mathbf L}_p=
+      \frac{\sum_{q\in\mathcal N(p)}w_{pq}\overline{\mathbf L}_q}
+           {\sum_{q\in\mathcal N(p)}w_{pq}},\quad
+      w_{pq}=w_xw_{\mathbf n}w_tw_\sigma,
+    \]
+    whose radius contracts as variance falls. The Raw Lab view never filters or sharpens the estimator.
+
+    \vfill
+    \begin{center}
+    \begin{tikzpicture}[x=1cm,y=.64cm,>=Latex,font=\scriptsize]
+      \fill[PanelAlt,rounded corners=2pt] (0,0) rectangle (22.7,2.18);
+      \draw[Line,->] (1.0,.36)--(21.7,.36) node[right,text=Muted] {$N$};
+      \draw[Line,->] (1.0,.36)--(1.0,1.98) node[above,text=Muted] {error};
+      \draw[Coral,very thick,domain=1.12:21.4,samples=70,smooth,variable=\x]
+        plot ({\x},{.20+1.62/sqrt(\x)});
+      \node[text=Coral,anchor=west] at (8.1,1.12) {$N^{-1/2}$ noise envelope};
+      \foreach \x in {1.5,2.5,4,7,11,16,21}{\fill[Gold] (\x,{.20+1.62/sqrt(\x)}) circle (.07);}
+      \node[text=Cyan,anchor=west] at (15.5,.68) {$N\to\infty$ while stationary};
+    \end{tikzpicture}
+    \end{center}
+  }}
+
+  \vspace{0.30cm}
   \hspace*{\outersep}%
-  \begin{beamercolorbox}[wd=\dimexpr\textwidth-2\outersep\relax,ht=4.35cm,dp=0.35cm,leftskip=0.55cm,rightskip=0.55cm,rounded=true]{block body}
-    \begin{minipage}[c][3.85cm][c]{0.72\linewidth}
-      {\fontsize{18}{21}\selectfont\bfseries\color{Ivory}Sources and further reading}\par\vspace{0.13cm}
-      {\fontsize{14.5}{17}\selectfont
-      D. White and P. Nylander, \href{https://www.skytopia.com/project/fractal/mandelbulb.html}{\textcolor{Cyan}{\emph{The Unravelling of the Real 3D Mandelbrot Fractal}}}, 2009
-      \enspace$\bullet$\enspace
-      J. C. Hart, \href{https://doi.org/10.1007/s003710050084}{\textcolor{Cyan}{``Sphere Tracing''}}, \emph{The Visual Computer} 12, 1996
-      \enspace$\bullet$\enspace
-      A. Thall, \href{https://andrewthall.org/papers/df64_qf128.pdf}{\textcolor{Cyan}{``Extended-Precision Floating-Point Numbers for GPU Computation''}}, 2007
-      \enspace$\bullet$\enspace
-      J. T. Kajiya, \href{https://doi.org/10.1145/15886.15902}{\textcolor{Cyan}{``The Rendering Equation''}}, SIGGRAPH, 1986.}
+  \begin{beamercolorbox}[wd=\dimexpr\textwidth-2\outersep\relax,ht=3.42cm,dp=0.22cm,leftskip=0.42cm,rightskip=0.42cm,rounded=true]{block body}
+    \begin{minipage}[c][3.05cm][c]{0.75\linewidth}
+      {\fontsize{13.5}{16}\selectfont\bfseries\color{Ivory}Primary references}\par\vspace{0.08cm}
+      {\fontsize{10.4}{13}\selectfont
+        B. Mandelbrot, \emph{The Fractal Geometry of Nature}, 1982
+        \enspace$\bullet$\enspace
+        D. White and P. Nylander, \href{https://www.skytopia.com/project/fractal/mandelbulb.html}{\textcolor{Cyan}{\emph{The Unravelling of the Real 3D Mandelbrot Fractal}}}, 2009
+        \enspace$\bullet$\enspace
+        J. C. Hart, \href{https://doi.org/10.1007/s003710050084}{\textcolor{Cyan}{Sphere Tracing}}, 1996
+        \enspace$\bullet$\enspace
+        J. T. Kajiya, \href{https://doi.org/10.1145/15886.15902}{\textcolor{Cyan}{The Rendering Equation}}, 1986
+        \enspace$\bullet$\enspace
+        B. Walter et al., \href{https://doi.org/10.2312/EGWR/EGSR07/195-206}{\textcolor{Cyan}{Microfacet Models for Refraction}}, 2007.}
+      \par\vspace{0.08cm}
+      {\fontsize{9.5}{12}\selectfont\color{Muted}
+        Notation: $\positive{x}=\max(x,0)$. Distance-estimator formulae are asymptotic numerical approximations; finite iteration and finite precision do not certify exact membership on a fractal boundary.}
     \end{minipage}\hfill
-    \begin{minipage}[c][3.85cm][c]{0.20\linewidth}
+    \begin{minipage}[c][3.05cm][c]{0.22\linewidth}
       \raggedleft
-      \begin{minipage}[c]{4.3cm}
-        \centering{\setlength{\fboxsep}{0.12cm}\colorbox{white}{\qrcode[height=3.35cm]{https://github.com/Searlas-0/mandelbulb-pt}}}
-      \end{minipage}\hspace{0.35cm}%
-      \begin{minipage}[c]{9.0cm}
-        {\fontsize{18}{21}\selectfont\bfseries\color{Ivory}Explore the interactive demo}\par\vspace{0.10cm}
-        {\fontsize{14}{17}\selectfont\color{Muted}Scan for source and local launch instructions.}\par
-        {\fontsize{12}{15}\selectfont\ttfamily\color{Cyan}github.com/Searlas-0/mandelbulb-pt}
+      \begin{minipage}[c]{3.0cm}
+        \centering\colorbox{white}{\qrcode[height=2.55cm]{https://github.com/Searlas-0/mandelbulb-pt}}
+      \end{minipage}\hspace{0.20cm}%
+      \begin{minipage}[c]{9.8cm}
+        {\fontsize{13}{16}\selectfont\bfseries\color{Ivory}Explore the interactive demo}\par\vspace{0.06cm}
+        {\fontsize{9.5}{12}\selectfont\color{Muted}Compare motion sphere tracing, the Raw Lab estimator, and the converged path-traced display.}\par
+        {\fontsize{9.2}{11}\selectfont\ttfamily\color{Cyan}github.com/Searlas-0/mandelbulb-pt}
       \end{minipage}
     \end{minipage}
   \end{beamercolorbox}
