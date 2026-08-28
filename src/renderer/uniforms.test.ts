@@ -194,6 +194,23 @@ describe('renderer invalidation signatures', () => {
     expect(createTraceSignature(changed)).toBe(createTraceSignature(request));
   });
 
+  it('preserves raw accumulation across Lab and denoiser presentation changes', () => {
+    const request = classicRequest();
+    const changed: RenderRequest = {
+      ...request,
+      settings: { ...request.settings, denoiseStrength: 0.95 },
+      scene: {
+        ...request.scene,
+        labView: 'normal',
+        denoiserEnabled: !request.scene.denoiserEnabled,
+      },
+    };
+
+    expect(createGeometrySignature(changed)).toBe(createGeometrySignature(request));
+    expect(createRadianceSignature(changed)).toBe(createRadianceSignature(request));
+    expect(createTraceSignature(changed)).toBe(createTraceSignature(request));
+  });
+
   it('separates geometry changes from radiance changes', () => {
     const request = classicRequest();
     const geometry: RenderRequest = {

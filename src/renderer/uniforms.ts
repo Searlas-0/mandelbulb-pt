@@ -264,13 +264,10 @@ export function createRadianceSignature(request: RenderRequest): string {
     normalized.roughness,
     normalized.specularF0,
     normalized.domeAngularRadius,
-    normalized.denoiseStrength,
     request.settings.palette,
     normalized.palettePhase,
     request.seed ?? 0x6d2b79f5,
     request.scene.lightingMode,
-    request.scene.labView,
-    request.scene.denoiserEnabled,
   ]);
 }
 

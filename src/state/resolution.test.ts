@@ -46,11 +46,12 @@ describe('render resolution policy', () => {
   });
 
   it('selects and steps only among supported flight tiers', () => {
-    expect(nearestFlightRenderScale(0.44)).toBe(0.4);
-    expect(nearestFlightRenderScale(0.6)).toBe(0.67);
-    expect(stepFlightRenderScale(0.4, 'down')).toBe(0.4);
-    expect(stepFlightRenderScale(0.4, 'up')).toBe(0.5);
-    expect(stepFlightRenderScale(0.67, 'up')).toBe(0.67);
+    expect(FLIGHT_RENDER_SCALES).toEqual([1 / 3, 0.5, 0.75, 1]);
+    expect(nearestFlightRenderScale(0.44)).toBe(0.5);
+    expect(nearestFlightRenderScale(0.7)).toBe(0.75);
+    expect(stepFlightRenderScale(1 / 3, 'down')).toBe(1 / 3);
+    expect(stepFlightRenderScale(0.5, 'up')).toBe(0.75);
+    expect(stepFlightRenderScale(1, 'up')).toBe(1);
   });
 
   it('sanitizes invalid viewport inputs', () => {

@@ -1,7 +1,8 @@
 import type { RendererMode } from './types';
 
 export const MAX_SETTLED_PIXELS = 2560 * 1440;
-export const FLIGHT_RENDER_SCALES = [0.4, 0.5, 0.67] as const;
+/** Ordered low-to-high quality ladder for the interactive renderer. */
+export const FLIGHT_RENDER_SCALES = [1 / 3, 0.5, 0.75, 1] as const;
 
 export type FlightRenderScale = (typeof FLIGHT_RENDER_SCALES)[number];
 
@@ -50,7 +51,7 @@ export function computeRenderResolution(request: ResolutionRequest): RenderResol
   const displayWidth = Math.max(1, Math.round(cssWidth * pixelRatio));
   const displayHeight = Math.max(1, Math.round(cssHeight * pixelRatio));
   const capScale = Math.min(1, Math.sqrt(maxPixels / (displayWidth * displayHeight)));
-  const modeScale = request.mode === 'flight' ? (request.flightScale ?? 0.5) : 1;
+  const modeScale = request.mode === 'flight' ? (request.flightScale ?? 0.75) : 1;
   const requestedScale = capScale * modeScale;
   const width = Math.max(1, Math.floor(displayWidth * requestedScale));
   const height = Math.max(1, Math.floor(displayHeight * requestedScale));

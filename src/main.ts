@@ -84,7 +84,7 @@ let gpuPaused = false;
 let disposed = false;
 let lastFrameAt = performance.now();
 let smoothedFrameMs = 0;
-let flightScale: FlightRenderScale = 0.5;
+let flightScale: FlightRenderScale = 0.75;
 let slowFlightFrames = 0;
 let fastFlightFrames = 0;
 let scaleCooldownUntil = 0;
@@ -586,10 +586,12 @@ function updateFlightQuality(result: RenderFrameResult, timestamp: number): void
     return;
   }
 
-  if (result.gpuLatencyMs > 32) {
+  // Interactive flight targets 20 fps. Downshift quickly when we miss that
+  // budget, then recover conservatively to avoid visible resolution pumping.
+  if (result.gpuLatencyMs > 50) {
     slowFlightFrames += 1;
     fastFlightFrames = 0;
-  } else if (result.gpuLatencyMs < 14) {
+  } else if (result.gpuLatencyMs < 38) {
     fastFlightFrames += 1;
     slowFlightFrames = 0;
   } else {
