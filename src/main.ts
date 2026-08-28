@@ -1,6 +1,26 @@
 import './styles.css';
 
-import { CameraController } from './camera';
+import {
+  CameraController,
+  getCameraPose,
+  MIN_LOG2_DISTANCE,
+  scaleVec3,
+} from './camera';
+import {
+  CameraPathRecorder,
+  createOrbitShot,
+  createPanShot,
+  createZoomShot,
+  MAX_CAMERA_PATH_DURATION_SECONDS,
+  type CameraPathV1,
+} from './animation';
+import {
+  encodeCameraPathToWebM,
+  getOfflineResolution,
+  type OfflineRenderProgress,
+  type WebMCodec,
+  type WebMEncodingProgress,
+} from './offline';
 import {
   ApplicationStateStore,
   computeRenderResolution,
@@ -13,12 +33,15 @@ import {
   type Telemetry,
 } from './state';
 import {
+  createGeometrySignature,
+  minimumResolvableDistance,
   RendererUnavailableError,
   WebGPURenderer,
   type RenderFrameResult,
   type RendererStatus,
 } from './renderer';
 import { createExhibitUI } from './ui';
+import type { AnimationStudioRenderRequest } from './ui/types';
 
 const app = document.querySelector<HTMLElement>('#app');
 
@@ -46,6 +69,16 @@ let flightScale: FlightRenderScale = 0.5;
 let slowFlightFrames = 0;
 let fastFlightFrames = 0;
 let scaleCooldownUntil = 0;
+let lastPickedGeometrySignature = '';
+let dollyMinimumLog2Distance = MIN_LOG2_DISTANCE;
+let cameraPathRecorder: CameraPathRecorder | null = null;
+let cameraPathRecordingStartedAt = 0;
+let cameraPathRecordingTimer: number | null = null;
+let cameraPathKeyframeCount = 0;
+let cameraPathLastTime = 0;
+let recordedCameraPath: CameraPathV1 | null = null;
+let animationAbortController: AbortController | null = null;
+let animationProgressSnapshot: WebMEncodingProgress | null = null;
 const idleWaiters = new Set<() => void>();
 
 const ui = createExhibitUI({
@@ -55,8 +88,11 @@ const ui = createExhibitUI({
   callbacks: {
     onSettingsPatch(patch): void {
       const invalidation = store.patchSettings(patch);
-      if (invalidation === 'accumulation') {
+      if (invalidation === 'geometry') {
         markInteraction();
+      } else if (invalidation === 'radiance') {
+        modeController.forceConverging();
+        scheduleFrame();
       } else {
         scheduleFrame();
       }
@@ -68,10 +104,17 @@ const ui = createExhibitUI({
       markInteraction();
       cameraController.reset();
     },
+    onToggleFreeze(frozen): void {
+      cameraController.setFrozen(frozen);
+    },
     onResetPreset(presetId): void {
       selectPreset(presetId);
     },
     onSaveImage: saveCurrentImage,
+    onStartRecording: startCameraPathRecording,
+    onStopRecording: stopCameraPathRecording,
+    onRenderAnimation: renderAnimation,
+    onCancelAnimation: cancelAnimation,
     onInteractionEnd: scheduleFrame,
     onPanelVisibilityChange(): void {
       scheduleFrame();
@@ -87,6 +130,10 @@ const cameraController = new CameraController(canvas, {
   onChange(camera): void {
     store.setCamera(camera);
   },
+  onFreezeChange(frozen): void {
+    ui.setCameraFrozen(frozen);
+    scheduleFrame();
+  },
 });
 
 const unsubscribeStore = store.subscribe((change) => {
@@ -96,8 +143,11 @@ const unsubscribeStore = store.subscribe((change) => {
     cameraController.setState(change.state.camera, true);
   }
 
-  if (change.invalidation === 'accumulation') {
+  if (change.invalidation === 'geometry') {
     renderer?.invalidate();
+    lastPickedGeometrySignature = '';
+  } else if (change.invalidation === 'radiance') {
+    renderer?.invalidateRadiance();
   }
 
   scheduleFrame();
@@ -195,6 +245,7 @@ async function renderFrame(timestamp: number): Promise<void> {
   lastFrameAt = timestamp;
 
   try {
+    updateDollyBounds(activeRenderer, resolutionFor('converging').height);
     cameraController.update(deltaSeconds);
     const modeUpdate = modeController.update(timestamp);
     if (modeUpdate.resetAccumulation) {
@@ -204,12 +255,12 @@ async function renderFrame(timestamp: number): Promise<void> {
     const state = store.state;
     const resolution = resolutionFor(modeUpdate.mode);
     activeRenderer.resize(resolution.width, resolution.height);
-
-    const result = await activeRenderer.renderFrame({
+    const request = {
       camera: state.camera,
       settings: state.settings,
       mode: modeUpdate.mode,
-    });
+    } as const;
+    const result = await activeRenderer.renderFrame(request);
 
     if (activeRenderer !== renderer || disposed) {
       return;
@@ -218,14 +269,16 @@ async function renderFrame(timestamp: number): Promise<void> {
     canvas.dataset.rendered = String(result.submitted || canvas.dataset.rendered === 'true');
     canvas.dataset.mode = result.mode;
     canvas.dataset.samples = String(result.samples);
+    canvas.dataset.geometry = result.geometryStatus;
+    canvas.dataset.precision = result.precisionTier;
     updateTelemetry(result, resolution);
     updateFlightQuality(result, timestamp);
+    await updateCenterSurfacePick(activeRenderer, request, result);
 
-    const latestSettings = store.state.settings;
     const shouldContinue =
       renderRequested ||
       modeController.mode === 'flight' ||
-      (modeController.mode === 'converging' && result.samples < latestSettings.maxSamples);
+      modeController.mode === 'converging';
 
     if (shouldContinue) {
       renderRequested = true;
@@ -240,6 +293,54 @@ async function renderFrame(timestamp: number): Promise<void> {
     if (renderRequested) {
       scheduleFrame();
     }
+  }
+}
+
+function updateDollyBounds(activeRenderer: WebGPURenderer, renderHeight: number): void {
+  const state = store.state;
+  const minimumDistance = minimumResolvableDistance({
+    pivot: state.camera.pivot,
+    fovDegrees: state.settings.fovDegrees,
+    renderHeight,
+    deepAvailable: activeRenderer.supportsDeepPrecision,
+  });
+  dollyMinimumLog2Distance = Math.max(
+    MIN_LOG2_DISTANCE,
+    Math.min(Math.log2(50), Math.log2(minimumDistance)),
+  );
+  cameraController.setDollyBounds({ minLog2Distance: dollyMinimumLog2Distance });
+}
+
+async function updateCenterSurfacePick(
+  activeRenderer: WebGPURenderer,
+  request: Parameters<WebGPURenderer['renderFrame']>[0],
+  result: RenderFrameResult,
+): Promise<void> {
+  if (
+    !result.submitted
+    || result.mode !== 'converging'
+    || result.geometryStatus !== 'full'
+  ) {
+    return;
+  }
+
+  const signature = createGeometrySignature(request);
+  if (signature === lastPickedGeometrySignature) {
+    return;
+  }
+  lastPickedGeometrySignature = signature;
+  const pick = await activeRenderer.pickSurface();
+  if (activeRenderer !== renderer || disposed) {
+    return;
+  }
+  const current = store.state;
+  const currentSignature = createGeometrySignature({
+    camera: current.camera,
+    settings: current.settings,
+    mode: 'converging',
+  });
+  if (currentSignature === signature) {
+    cameraController.setCenterSurfacePick(pick);
   }
 }
 
@@ -269,6 +370,14 @@ function updateTelemetry(result: RenderFrameResult, resolution: RenderResolution
     renderHeight: result.height,
     renderScale: resolution.renderScale,
     minimumSamples: result.samples,
+    geometryStatus: result.geometryStatus,
+    precisionTier:
+      store.state.camera.log2Distance <= dollyMinimumLog2Distance + 1e-6
+        ? 'limit'
+        : result.precisionTier,
+    effectiveEpsilon: result.effectiveEpsilon,
+    pixelWorldSize: result.pixelWorldSize,
+    magnification: result.magnification,
   };
   ui.setTelemetry(telemetry);
 }
@@ -436,14 +545,15 @@ async function saveCurrentImage(): Promise<void> {
     const snapshot = store.state;
     const telemetry = activeRenderer.telemetry;
     const needsCompleteSample =
-      telemetry.mode === 'converging' &&
-      (telemetry.samples === 0 ||
-        (telemetry.phase !== 0 && telemetry.samples < snapshot.settings.maxSamples));
+      telemetry.mode !== 'converging'
+      || telemetry.geometryStatus !== 'full'
+      || telemetry.samples === 0
+      || telemetry.phase !== 0;
     if (needsCompleteSample) {
       const resolution = resolutionFor('converging');
       activeRenderer.resize(resolution.width, resolution.height);
       let result: RenderFrameResult;
-      let remainingPhases = 4;
+      let remainingPasses = 6;
       do {
         result = await activeRenderer.renderFrame({
           camera: snapshot.camera,
@@ -451,11 +561,14 @@ async function saveCurrentImage(): Promise<void> {
           mode: 'converging',
         });
         updateTelemetry(result, resolution);
-        remainingPhases -= 1;
+        remainingPasses -= 1;
       } while (
-        remainingPhases > 0 &&
-        result.reason !== 'sample-limit' &&
-        (result.phase !== 0 || result.samples === 0)
+        remainingPasses > 0
+        && (
+          result.geometryStatus !== 'full'
+          || result.phase !== 0
+          || result.samples === 0
+        )
       );
     }
 
@@ -465,6 +578,260 @@ async function saveCurrentImage(): Promise<void> {
     capturePaused = false;
     scheduleFrame();
   }
+}
+
+function startCameraPathRecording(): void {
+  if (animationAbortController !== null) {
+    throw new Error('Wait for the offline render to finish before recording a camera path.');
+  }
+  if (cameraPathRecorder !== null) {
+    return;
+  }
+
+  recordedCameraPath = null;
+  cameraPathRecorder = new CameraPathRecorder(store.state.camera);
+  cameraPathRecordingStartedAt = performance.now();
+  cameraPathLastTime = 0;
+  cameraPathKeyframeCount = 1;
+  ui.setRecordingState({
+    status: 'recording',
+    durationSeconds: 0,
+    keyframeCount: cameraPathKeyframeCount,
+  });
+  cameraPathRecordingTimer = window.setInterval(
+    sampleCameraPathRecording,
+    1_000 / 30,
+  );
+}
+
+function sampleCameraPathRecording(): void {
+  const recorder = cameraPathRecorder;
+  if (recorder === null) {
+    return;
+  }
+  const elapsed = Math.min(
+    MAX_CAMERA_PATH_DURATION_SECONDS,
+    Math.max(0, (performance.now() - cameraPathRecordingStartedAt) / 1_000),
+  );
+  if (elapsed > cameraPathLastTime + 1e-6) {
+    recorder.record(elapsed, store.state.camera);
+    cameraPathLastTime = elapsed;
+    cameraPathKeyframeCount += 1;
+  }
+  ui.setRecordingState({
+    status: 'recording',
+    durationSeconds: elapsed,
+    keyframeCount: cameraPathKeyframeCount,
+  });
+  if (elapsed >= MAX_CAMERA_PATH_DURATION_SECONDS) {
+    stopCameraPathRecording();
+  }
+}
+
+function stopCameraPathRecording(): void {
+  if (cameraPathRecordingTimer !== null) {
+    window.clearInterval(cameraPathRecordingTimer);
+    cameraPathRecordingTimer = null;
+  }
+  const recorder = cameraPathRecorder;
+  if (recorder === null) {
+    return;
+  }
+
+  const elapsed = Math.min(
+    MAX_CAMERA_PATH_DURATION_SECONDS,
+    Math.max(0, (performance.now() - cameraPathRecordingStartedAt) / 1_000),
+  );
+  if (elapsed > cameraPathLastTime + 1e-6) {
+    recorder.record(elapsed, store.state.camera);
+    cameraPathLastTime = elapsed;
+    cameraPathKeyframeCount += 1;
+  }
+  recordedCameraPath = recorder.finish(elapsed);
+  cameraPathRecorder = null;
+  ui.setRecordingState({
+    status: 'ready',
+    durationSeconds: recordedCameraPath.durationSeconds,
+    keyframeCount: recordedCameraPath.keyframes.length,
+  });
+}
+
+function createRequestedCameraPath(request: AnimationStudioRenderRequest): CameraPathV1 {
+  if (request.source === 'recorded') {
+    if (recordedCameraPath === null) {
+      throw new Error('Record a camera path before selecting the recorded source.');
+    }
+    return recordedCameraPath;
+  }
+
+  const state = store.state;
+  switch (request.shot) {
+    case 'zoom':
+      return createZoomShot({
+        camera: state.camera,
+        durationSeconds: request.durationSeconds,
+        endLog2Distance: Math.max(
+          dollyMinimumLog2Distance,
+          Math.min(Math.log2(50), state.camera.log2Distance - request.amount),
+        ),
+      });
+    case 'orbit':
+      return createOrbitShot({
+        camera: state.camera,
+        durationSeconds: request.durationSeconds,
+        yawDegrees: request.amount,
+      });
+    case 'pan': {
+      const resolution = getOfflineResolution(request.resolution);
+      const pose = getCameraPose(state.camera);
+      const viewWidth =
+        2
+        * pose.distance
+        * Math.tan((state.settings.fovDegrees * Math.PI) / 360)
+        * (resolution.width / resolution.height);
+      return createPanShot({
+        camera: state.camera,
+        durationSeconds: request.durationSeconds,
+        offset: scaleVec3(pose.right, request.amount * viewWidth),
+      });
+    }
+  }
+}
+
+async function renderAnimation(request: AnimationStudioRenderRequest): Promise<void> {
+  const activeRenderer = renderer;
+  if (!activeRenderer || gpuPaused) {
+    throw new Error('The renderer is not ready yet.');
+  }
+  if (animationAbortController !== null) {
+    throw new Error('An offline animation is already rendering.');
+  }
+  if (cameraPathRecorder !== null) {
+    throw new Error('Stop the camera recording before rendering an animation.');
+  }
+
+  const cameraPath = createRequestedCameraPath(request);
+  const snapshot = store.state;
+  const previousFrozen = cameraController.isFrozen;
+  const controller = new AbortController();
+  animationAbortController = controller;
+  animationProgressSnapshot = null;
+  capturePaused = true;
+  cancelScheduledFrame();
+  cameraController.freeze();
+  ui.setAnimationVideo(null);
+
+  try {
+    await waitForRenderLoopIdle();
+    if (activeRenderer !== renderer || disposed) {
+      throw new Error('The renderer changed while preparing the animation.');
+    }
+
+    const frameCanvas = typeof OffscreenCanvas === 'undefined'
+      ? document.createElement('canvas')
+      : new OffscreenCanvas(1, 1);
+    let activeCodec: WebMCodec | null = null;
+    const result = await encodeCameraPathToWebM({
+      cameraPath,
+      resolution: request.resolution,
+      quality: request.quality,
+      canvas: frameCanvas,
+      signal: controller.signal,
+      onProgress(progress): void {
+        activeCodec = progress.codec;
+        animationProgressSnapshot = progress;
+        ui.setAnimationProgress(progress);
+      },
+      async renderFrame(context): Promise<ImageData> {
+        const image = await activeRenderer.renderTiledFrame(
+          {
+            camera: context.frame.camera,
+            settings: snapshot.settings,
+            mode: 'converging',
+            seed: (0x6d2b79f5 ^ context.frame.frameIndex) >>> 0,
+          },
+          {
+            width: context.resolution.width,
+            height: context.resolution.height,
+            samplesPerPixel: context.quality.samplesPerPixel,
+            maxIterations: context.quality.maxIterations,
+            maxSteps: context.quality.maxSteps,
+            maxBounces: context.quality.maxBounces,
+            tileSize: context.tilePlan.tileSize,
+            signal: controller.signal,
+            onProgress(tile): void {
+              const tileFraction =
+                (tile.tileIndex + tile.completedSamples / tile.totalSamples)
+                / Math.max(1, tile.tileCount);
+              const progress: WebMEncodingProgress = {
+                phase: 'rendering',
+                codec: activeCodec,
+                completedFrames: context.frame.frameIndex,
+                totalFrames: context.frameCount,
+                currentFrameIndex: context.frame.frameIndex,
+                fraction:
+                  (context.frame.frameIndex + tileFraction)
+                  / Math.max(1, context.frameCount),
+              };
+              animationProgressSnapshot = progress;
+              ui.setAnimationProgress(progress);
+            },
+          },
+        );
+        return image;
+      },
+    });
+
+    const filename = `mandelbulb-${request.resolution}-${request.quality}.webm`;
+    ui.setAnimationVideo({ blob: result.blob, filename });
+    ui.announce(
+      `${result.metadata.frameCount.toLocaleString()} frame ${result.codec.toUpperCase()} animation ready.`,
+    );
+  } catch (error) {
+    const cancelled = controller.signal.aborted;
+    ui.setAnimationProgress(animationTerminalProgress(cancelled ? 'cancelled' : 'failed'));
+    if (cancelled) {
+      ui.announce('Animation render cancelled.');
+      return;
+    }
+    throw error;
+  } finally {
+    animationAbortController = null;
+    animationProgressSnapshot = null;
+    const liveResolution = resolutionFor('converging');
+    if (activeRenderer === renderer && !disposed) {
+      activeRenderer.resize(liveResolution.width, liveResolution.height);
+      activeRenderer.invalidate();
+      lastPickedGeometrySignature = '';
+    }
+    modeController.forceConverging();
+    cameraController.setFrozen(previousFrozen);
+    capturePaused = false;
+    lastFrameAt = performance.now();
+    scheduleFrame();
+  }
+}
+
+function animationTerminalProgress(
+  state: 'cancelled' | 'failed',
+): OfflineRenderProgress {
+  const snapshot = animationProgressSnapshot;
+  return {
+    state,
+    completedFrames: snapshot?.completedFrames ?? 0,
+    totalFrames: snapshot?.totalFrames ?? 0,
+    completedTiles: 0,
+    totalTiles: 0,
+    currentFrameIndex: null,
+    currentTileIndex: null,
+    fraction: snapshot?.fraction ?? 0,
+  };
+}
+
+function cancelAnimation(): void {
+  animationAbortController?.abort(
+    new DOMException('The offline animation was cancelled.', 'AbortError'),
+  );
 }
 
 function waitForRenderLoopIdle(): Promise<void> {
@@ -509,6 +876,15 @@ function disposeApplication(): void {
 
   disposed = true;
   initializationToken += 1;
+  animationAbortController?.abort(
+    new DOMException('The application is closing.', 'AbortError'),
+  );
+  animationAbortController = null;
+  if (cameraPathRecordingTimer !== null) {
+    window.clearInterval(cameraPathRecordingTimer);
+    cameraPathRecordingTimer = null;
+  }
+  cameraPathRecorder = null;
   cancelScheduledFrame();
   lifecycle.abort();
   resizeObserver.disconnect();

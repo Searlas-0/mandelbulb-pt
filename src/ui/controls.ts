@@ -28,10 +28,6 @@ function degrees(value: number): string {
   return `${number.format(value)}\u00b0`;
 }
 
-function samples(value: number): string {
-  return `${integer.format(value)} spp`;
-}
-
 function epsilon(value: number): string {
   if (value < 0.001) {
     const [coefficient = '', exponent = ''] = value.toExponential(1).split('e');
@@ -63,9 +59,9 @@ export const CONTROL_SECTIONS: readonly ControlSectionDefinition[] = [
       {
         key: 'power',
         label: 'Power',
-        help: 'Exponent n in the spherical map P\u2099.',
-        step: 0.1,
-        format: (value) => number.format(value),
+        help: 'Integer exponent n in the algebraic spherical power map P\u2099.',
+        step: 1,
+        format: (value) => integer.format(value),
       },
       {
         key: 'maxIterations',
@@ -86,40 +82,26 @@ export const CONTROL_SECTIONS: readonly ControlSectionDefinition[] = [
   {
     id: 'lighting',
     title: 'Lighting',
-    summary: 'Position a finite sun and balance it against environment illumination.',
+    summary: 'Balance a broad, camera-relative view light with neutral fill and restrained crevice contrast.',
     controls: [
       {
-        key: 'sunAzimuth',
-        label: 'Sun azimuth',
-        help: 'Horizontal direction of the sun around the fractal.',
-        step: 1,
-        format: degrees,
-      },
-      {
-        key: 'sunElevation',
-        label: 'Sun elevation',
-        help: 'Height of the sun above the horizon.',
-        step: 1,
-        format: degrees,
-      },
-      {
-        key: 'sunAngularRadius',
-        label: 'Sun radius',
-        help: 'Angular radius of the sampled light; larger values soften shadows.',
-        step: 0.05,
-        format: degrees,
-      },
-      {
-        key: 'sunIntensity',
-        label: 'Sun intensity',
-        help: 'Radiance scale of direct sunlight.',
+        key: 'viewLightIntensity',
+        label: 'View light',
+        help: 'Intensity of the broad hemisphere behind the camera; it follows the view to keep the subject legible.',
         step: 0.1,
         format: (value) => number.format(value),
       },
       {
-        key: 'skyIntensity',
-        label: 'Sky intensity',
-        help: 'Radiance scale of the surrounding environment.',
+        key: 'creviceStrength',
+        label: 'Crevice contrast',
+        help: 'Retains a small amount of indirect occlusion in folds without casting a hard shadow.',
+        step: 0.01,
+        format: (value) => number.format(value),
+      },
+      {
+        key: 'environmentIntensity',
+        label: 'Environment',
+        help: 'Neutral illumination arriving from the rest of the surrounding sphere.',
         step: 0.05,
         format: (value) => number.format(value),
       },
@@ -128,7 +110,7 @@ export const CONTROL_SECTIONS: readonly ControlSectionDefinition[] = [
   {
     id: 'path-tracing',
     title: 'Path tracing',
-    summary: 'Trade render time for deeper light transport and cleaner convergence.',
+    summary: 'Choose the depth of indirect light transport. Samples continue accumulating without a fixed cap while the camera is still.',
     controls: [
       {
         key: 'maxBounces',
@@ -137,19 +119,12 @@ export const CONTROL_SECTIONS: readonly ControlSectionDefinition[] = [
         step: 1,
         format: (value) => integer.format(value),
       },
-      {
-        key: 'maxSamples',
-        label: 'Sample limit',
-        help: 'Maximum progressive samples accumulated per pixel.',
-        step: 1,
-        format: samples,
-      },
     ],
   },
   {
     id: 'optics',
     title: 'Optics',
-    summary: 'Control the virtual camera lens and the final display exposure.',
+    summary: 'Control the camera field of view and the final display exposure.',
     controls: [
       {
         key: 'fovDegrees',
@@ -157,20 +132,6 @@ export const CONTROL_SECTIONS: readonly ControlSectionDefinition[] = [
         help: 'Vertical angular extent of the camera view.',
         step: 0.5,
         format: degrees,
-      },
-      {
-        key: 'aperture',
-        label: 'Aperture',
-        help: 'Thin-lens radius; zero produces a pinhole camera.',
-        step: 0.001,
-        format: fixed(3),
-      },
-      {
-        key: 'focalDistance',
-        label: 'Focus distance',
-        help: 'Distance from the camera to the sharp focal plane.',
-        step: 0.1,
-        format: (value) => number.format(value),
       },
       {
         key: 'exposure',

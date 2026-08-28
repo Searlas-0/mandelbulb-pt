@@ -1190,7 +1190,7 @@ function decodeOctahedral(packed: number): [number, number, number] {
   };
   let x = signed(packed & 0xffff);
   let y = signed((packed >>> 16) & 0xffff);
-  let z = 1 - Math.abs(x) - Math.abs(y);
+  const z = 1 - Math.abs(x) - Math.abs(y);
   if (z < 0) {
     const oldX = x;
     x = (1 - Math.abs(y)) * Math.sign(oldX || 1);

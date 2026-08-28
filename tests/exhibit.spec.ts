@@ -98,6 +98,17 @@ test('renders the exhibit, applies controls and presets, and exports a PNG', asy
       { timeout: 60_000, message: 'progressive rendering should accumulate at least one sample' },
     )
     .toBeGreaterThan(0);
+  await expect(telemetry.locator('.telemetry__geometry')).toHaveText('Full detail');
+  await expect(telemetry.locator('.telemetry__precision')).toHaveText(/f32|Deep|limit/i);
+  await expect(telemetry.locator('.telemetry__samples')).not.toContainText('/');
+
+  const freezeButton = page.locator('.topbar__freeze-camera');
+  await expect(freezeButton).toHaveAttribute('aria-pressed', 'false');
+  await freezeButton.click();
+  await expect(freezeButton).toHaveAttribute('aria-pressed', 'true');
+  await expect(freezeButton).toHaveAccessibleName('Unfreeze camera');
+  await freezeButton.click();
+  await expect(freezeButton).toHaveAttribute('aria-pressed', 'false');
 
   const canvasImage = await canvas.screenshot();
   expect([...canvasImage.subarray(0, PNG_SIGNATURE.length)]).toEqual(PNG_SIGNATURE);
@@ -119,7 +130,7 @@ test('renders the exhibit, applies controls and presets, and exports a PNG', asy
   await expect(powerControl).toHaveValue('6');
   await powerControl.focus();
   await powerControl.press('ArrowRight');
-  await expect(powerControl).toHaveValue('6.1');
+  await expect(powerControl).toHaveValue('7');
   await expect(emberPreset).toHaveAttribute('aria-pressed', 'false');
   await page.getByRole('heading', { name: 'Controls', exact: true }).click();
 
@@ -132,6 +143,16 @@ test('renders the exhibit, applies controls and presets, and exports a PNG', asy
       { timeout: 60_000, message: 'rendering should resume after a scene edit' },
     )
     .toBeGreaterThan(0);
+
+  await page.getByText('Animation studio', { exact: true }).click();
+  const recordButton = page.getByRole('button', { name: 'Record', exact: true });
+  const stopButton = page.getByRole('button', { name: 'Stop', exact: true });
+  await recordButton.click();
+  await expect(stopButton).toBeEnabled();
+  await page.waitForTimeout(120);
+  await stopButton.click();
+  await expect(page.locator('.animation-studio__status').first()).toContainText('ready');
+  await expect(page.getByLabel('Path source').locator('option[value="recorded"]')).toBeEnabled();
 
   const samplesBeforeExposure = Number(await canvas.getAttribute('data-samples'));
   const exposureControl = page.getByLabel('Exposure', { exact: true });

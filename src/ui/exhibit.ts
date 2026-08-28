@@ -1,4 +1,10 @@
 import { PRESET_LIST } from '../state';
+import { MAX_PROCEDURAL_SHOT_DURATION_SECONDS } from '../animation';
+import {
+  OFFLINE_QUALITY_PRESETS,
+  OFFLINE_RESOLUTIONS,
+} from '../offline';
+import type { OfflineQualityId, OfflineResolutionId } from '../offline';
 import type {
   ApplicationState,
   PresetDefinition,
@@ -13,9 +19,14 @@ import {
 } from './controls';
 import type { NumericControlDefinition } from './controls';
 import type {
+  AnimationProgress,
+  AnimationRecordingState,
+  AnimationStudioRenderRequest,
+  AnimationVideoSource,
   CreateExhibitUIOptions,
   ExhibitOverlay,
   ExhibitUI,
+  ProceduralShotKind,
 } from './types';
 
 interface NumericBinding {
@@ -26,9 +37,38 @@ interface NumericBinding {
 
 interface TelemetryElements {
   mode: HTMLElement;
+  geometry: HTMLElement;
+  precision: HTMLElement;
   frame: HTMLElement;
   resolution: HTMLElement;
+  epsilon: HTMLElement;
+  pixelFootprint: HTMLElement;
+  magnification: HTMLElement;
   samples: HTMLElement;
+}
+
+interface AnimationStudioElements {
+  container: HTMLDetailsElement;
+  record: HTMLButtonElement;
+  stop: HTMLButtonElement;
+  recordingStatus: HTMLElement;
+  source: HTMLSelectElement;
+  recordedOption: HTMLOptionElement;
+  proceduralFields: HTMLElement;
+  shot: HTMLSelectElement;
+  duration: HTMLInputElement;
+  amount: HTMLInputElement;
+  amountLabel: HTMLLabelElement;
+  amountHelp: HTMLElement;
+  resolution: HTMLSelectElement;
+  quality: HTMLSelectElement;
+  render: HTMLButtonElement;
+  cancel: HTMLButtonElement;
+  progress: HTMLProgressElement;
+  progressStatus: HTMLElement;
+  videoRegion: HTMLElement;
+  video: HTMLVideoElement;
+  download: HTMLAnchorElement;
 }
 
 interface OverlayElements {
@@ -62,6 +102,12 @@ function button(className: string, text: string): HTMLButtonElement {
   return result;
 }
 
+function option(value: string, text: string): HTMLOptionElement {
+  const result = element('option', undefined, text);
+  result.value = value;
+  return result;
+}
+
 function setText(target: HTMLElement, value: string): void {
   if (target.textContent !== value) {
     target.textContent = value;
@@ -72,9 +118,11 @@ function addLabeledValue(
   list: HTMLDListElement,
   label: string,
   valueClass: string,
+  optional = false,
 ): HTMLElement {
-  list.append(element('dt', 'telemetry__label', label));
-  const value = element('dd', `telemetry__value ${valueClass}`, '\u2014');
+  const optionalClass = optional ? ' telemetry__optional' : '';
+  list.append(element('dt', `telemetry__label${optionalClass}`, label));
+  const value = element('dd', `telemetry__value ${valueClass}${optionalClass}`, '\u2014');
   list.append(value);
   return value;
 }
@@ -201,12 +249,12 @@ function createCameraHelp(): HTMLDetailsElement {
   details.append(element('summary', 'camera-help__summary', 'Camera controls'));
   const list = element('dl', 'camera-help__grid');
   const entries: readonly [string, string][] = [
-    ['Orbit', 'Left drag'],
-    ['Pan', 'Right / middle drag'],
-    ['Dolly', 'Mouse wheel'],
+    ['Pointer lock', 'Click viewport'],
+    ['Look', 'Mouse'],
+    ['Dolly', 'Wheel · LT / RT'],
     ['Move', 'W A S D'],
-    ['Down / up', 'Q / E'],
-    ['Move faster', 'Hold Shift'],
+    ['Down / up', 'Q / E · LB / RB'],
+    ['Freeze', 'F · gamepad A'],
     ['Reset view', 'R'],
   ];
   entries.forEach(([term, description]) => {
@@ -217,6 +265,172 @@ function createCameraHelp(): HTMLDetailsElement {
   });
   details.append(list);
   return details;
+}
+
+function createStudioField(
+  id: string,
+  labelText: string,
+  control: HTMLInputElement | HTMLSelectElement,
+): HTMLElement {
+  const field = element('div', 'animation-studio__field');
+  const label = element('label', 'animation-studio__label', labelText);
+  label.htmlFor = id;
+  control.id = id;
+  control.classList.add('animation-studio__input');
+  field.append(label, control);
+  return field;
+}
+
+function createAnimationStudio(): AnimationStudioElements {
+  const container = element('details', 'animation-studio') as HTMLDetailsElement;
+  container.append(element('summary', 'animation-studio__summary', 'Animation studio'));
+
+  const body = element('div', 'animation-studio__body');
+  body.append(
+    element(
+      'p',
+      'control-section__summary',
+      'Record a camera move or generate a smooth shot, then render a fixed-quality WebM.',
+    ),
+  );
+
+  const recording = element('section', 'animation-studio__group');
+  recording.append(element('h4', 'animation-studio__heading', 'Camera path'));
+  const recordingActions = element('div', 'animation-studio__actions');
+  const record = button('button button--quiet animation-studio__record', 'Record');
+  const stop = button('button button--quiet animation-studio__stop', 'Stop');
+  const recordingStatus = element('span', 'animation-studio__status', 'No recorded path');
+  recordingStatus.setAttribute('role', 'status');
+  recordingActions.append(record, stop);
+  recording.append(recordingActions, recordingStatus);
+
+  const setup = element('section', 'animation-studio__group');
+  setup.append(element('h4', 'animation-studio__heading', 'Shot setup'));
+  const setupGrid = element('div', 'animation-studio__grid');
+
+  const source = element('select') as HTMLSelectElement;
+  source.append(option('procedural', 'Procedural'), option('recorded', 'Recorded camera'));
+  const recordedOption = source.options[1];
+  if (!recordedOption) {
+    throw new Error('Animation path source option could not be created.');
+  }
+  recordedOption.disabled = true;
+
+  const shot = element('select') as HTMLSelectElement;
+  shot.append(option('zoom', 'Zoom'), option('orbit', 'Orbit'), option('pan', 'Pan'));
+
+  const duration = element('input') as HTMLInputElement;
+  duration.type = 'number';
+  duration.inputMode = 'decimal';
+  duration.min = '0.5';
+  duration.max = String(MAX_PROCEDURAL_SHOT_DURATION_SECONDS);
+  duration.step = '0.5';
+  duration.value = '6';
+
+  const amount = element('input') as HTMLInputElement;
+  amount.type = 'number';
+  amount.inputMode = 'decimal';
+  amount.min = '-8';
+  amount.max = '8';
+  amount.step = '0.25';
+  amount.value = '2';
+  amount.id = 'animation-amount';
+  amount.classList.add('animation-studio__input');
+  const amountField = element('div', 'animation-studio__field');
+  const amountLabel = element('label', 'animation-studio__label', 'Zoom amount') as HTMLLabelElement;
+  amountLabel.htmlFor = amount.id;
+  const amountHelp = element(
+    'span',
+    'animation-studio__field-help',
+    'Positive stops move closer.',
+  );
+  amountField.append(amountLabel, amount, amountHelp);
+
+  const proceduralFields = element('div', 'animation-studio__procedural');
+  proceduralFields.append(
+    createStudioField('animation-shot', 'Procedural shot', shot),
+    createStudioField('animation-duration', 'Duration (seconds)', duration),
+    amountField,
+  );
+
+  setupGrid.append(
+    createStudioField('animation-source', 'Path source', source),
+    proceduralFields,
+  );
+  setup.append(setupGrid);
+
+  const output = element('section', 'animation-studio__group');
+  output.append(element('h4', 'animation-studio__heading', 'Offline render'));
+  const outputGrid = element('div', 'animation-studio__grid animation-studio__grid--two');
+
+  const resolution = element('select') as HTMLSelectElement;
+  Object.values(OFFLINE_RESOLUTIONS).forEach((preset) => {
+    resolution.append(option(preset.id, preset.label));
+  });
+  resolution.value = '1080p';
+
+  const quality = element('select') as HTMLSelectElement;
+  Object.values(OFFLINE_QUALITY_PRESETS).forEach((preset) => {
+    quality.append(option(preset.id, preset.label));
+  });
+  quality.value = 'final';
+
+  outputGrid.append(
+    createStudioField('animation-resolution', 'Resolution', resolution),
+    createStudioField('animation-quality', 'Quality', quality),
+  );
+
+  const renderActions = element('div', 'animation-studio__actions');
+  const render = button('button button--primary animation-studio__render', 'Render WebM');
+  const cancel = button('button button--quiet animation-studio__cancel', 'Cancel');
+  renderActions.append(render, cancel);
+
+  const progress = element('progress', 'animation-studio__progress') as HTMLProgressElement;
+  progress.max = 1;
+  progress.value = 0;
+  progress.setAttribute('aria-label', 'Animation render progress');
+  const progressStatus = element('p', 'animation-studio__status', 'Ready to render');
+  progressStatus.setAttribute('role', 'status');
+  progressStatus.setAttribute('aria-live', 'polite');
+  output.append(outputGrid, renderActions, progress, progressStatus);
+
+  const videoRegion = element('section', 'animation-studio__video-region');
+  videoRegion.hidden = true;
+  const video = element('video', 'animation-studio__video') as HTMLVideoElement;
+  video.controls = true;
+  video.loop = true;
+  video.playsInline = true;
+  video.preload = 'metadata';
+  const download = element('a', 'button button--quiet animation-studio__download', 'Download WebM') as HTMLAnchorElement;
+  download.download = 'mandelbulb-animation.webm';
+  videoRegion.append(video, download);
+
+  body.append(recording, setup, output, videoRegion);
+  container.append(body);
+
+  return {
+    container,
+    record,
+    stop,
+    recordingStatus,
+    source,
+    recordedOption,
+    proceduralFields,
+    shot,
+    duration,
+    amount,
+    amountLabel,
+    amountHelp,
+    resolution,
+    quality,
+    render,
+    cancel,
+    progress,
+    progressStatus,
+    videoRegion,
+    video,
+    download,
+  };
 }
 
 function createOverlay(): OverlayElements {
@@ -251,6 +465,92 @@ function isPresetId(value: string, presets: readonly PresetDefinition[]): value 
   return presets.some((preset) => preset.id === value);
 }
 
+function formatWorldScale(value: number): string {
+  if (!Number.isFinite(value)) {
+    return '—';
+  }
+  if (value === 0) {
+    return '0';
+  }
+
+  const magnitude = Math.abs(value);
+  return magnitude < 0.001 || magnitude >= 10_000
+    ? value.toExponential(2)
+    : value.toPrecision(3);
+}
+
+function formatMagnification(value: number): string {
+  if (!Number.isFinite(value) || value <= 0) {
+    return '—';
+  }
+  if (value >= 10_000) {
+    return `${value.toExponential(2)}×`;
+  }
+  return `${value.toLocaleString('en-US', { maximumFractionDigits: value < 10 ? 2 : 0 })}×`;
+}
+
+function geometryStatusLabel(status: Telemetry['geometryStatus']): string {
+  switch (status) {
+    case 'preview':
+      return 'Preview';
+    case 'building':
+      return 'Refining';
+    case 'full':
+      return 'Full detail';
+  }
+}
+
+function precisionTierLabel(tier: Telemetry['precisionTier']): string {
+  switch (tier) {
+    case 'f32':
+      return 'f32';
+    case 'deep':
+      return 'Deep (high / low)';
+    case 'limit':
+      return 'Precision limit';
+    case 'deep-unavailable':
+      return 'Deep unavailable';
+  }
+}
+
+function animationPhase(progress: AnimationProgress): string {
+  return 'state' in progress ? progress.state : progress.phase;
+}
+
+function animationProgressLabel(progress: AnimationProgress): string {
+  const phase = animationPhase(progress);
+  const frameDetail = progress.totalFrames > 0
+    ? ` · ${progress.completedFrames.toLocaleString()} / ${progress.totalFrames.toLocaleString()} frames`
+    : '';
+
+  switch (phase) {
+    case 'idle':
+      return 'Ready to render';
+    case 'probing-codec':
+      return 'Checking WebM encoder…';
+    case 'rendering':
+      return `Rendering${frameDetail}`;
+    case 'finalizing':
+      return 'Finalizing WebM…';
+    case 'completed':
+      return 'Animation ready';
+    case 'cancelled':
+      return 'Render cancelled';
+    case 'failed':
+      return 'Render failed';
+  }
+
+  return 'Preparing animation…';
+}
+
+function isActiveAnimationProgress(progress: AnimationProgress | null): boolean {
+  if (progress === null) {
+    return false;
+  }
+  const phase = animationPhase(progress);
+  return phase === 'probing-codec' || phase === 'rendering' || phase === 'finalizing';
+}
+
 export function createExhibitUI(options: CreateExhibitUIOptions): ExhibitUI {
   const { root, canvas, initialState } = options;
   const presets = options.presets ?? PRESET_LIST;
@@ -260,10 +560,15 @@ export function createExhibitUI(options: CreateExhibitUIOptions): ExhibitUI {
   const numericBindings: NumericBinding[] = [];
   const colorInputs: HTMLInputElement[] = [];
   const presetButtons = new Map<PresetId, HTMLButtonElement>();
-  let maximumSamples = initialState.settings.maxSamples;
   let lastPresetId = initialState.activePreset ?? presets[0]?.id ?? 'classic';
   let overlayAction: (() => void | Promise<void>) | undefined;
   let capturePending = false;
+  let cameraFrozen = false;
+  let recordingState: AnimationRecordingState = { status: 'idle' };
+  let animationProgress: AnimationProgress | null = null;
+  let recordActionPending = false;
+  let renderRequestPending = false;
+  let ownedAnimationVideoUrl: string | null = null;
 
   const shell = element('main', 'exhibit');
   shell.dataset.panelOpen = 'false';
@@ -293,6 +598,10 @@ export function createExhibitUI(options: CreateExhibitUIOptions): ExhibitUI {
   identity.append(mark, titles);
 
   const topbarActions = element('div', 'topbar__actions');
+  const freezeCameraButton = button('button button--quiet topbar__freeze-camera', 'Freeze camera');
+  freezeCameraButton.title = 'Freeze camera (F or gamepad A)';
+  freezeCameraButton.setAttribute('aria-pressed', 'false');
+  freezeCameraButton.disabled = !callbacks.onToggleFreeze;
   const resetCameraButton = button('button button--quiet topbar__reset-camera', 'Reset camera');
   resetCameraButton.title = 'Reset camera (R)';
   resetCameraButton.disabled = !callbacks.onResetCamera;
@@ -301,7 +610,7 @@ export function createExhibitUI(options: CreateExhibitUIOptions): ExhibitUI {
   const panelToggle = button('button button--icon topbar__panel-toggle', 'Controls');
   panelToggle.setAttribute('aria-controls', 'exhibit-control-panel');
   panelToggle.setAttribute('aria-expanded', 'false');
-  topbarActions.append(resetCameraButton, saveButton, panelToggle);
+  topbarActions.append(freezeCameraButton, resetCameraButton, saveButton, panelToggle);
   topbar.append(identity, topbarActions);
 
   const panel = element('aside', 'control-panel');
@@ -369,7 +678,8 @@ export function createExhibitUI(options: CreateExhibitUIOptions): ExhibitUI {
   advanced.append(advancedBody);
   form.append(advanced);
 
-  panelScroll.append(presetSection, form);
+  const animationStudio = createAnimationStudio();
+  panelScroll.append(presetSection, form, animationStudio.container);
 
   const panelFooter = element('footer', 'control-panel__footer');
   const resetPresetButton = button('button button--quiet control-panel__reset-preset', 'Reset preset');
@@ -391,8 +701,13 @@ export function createExhibitUI(options: CreateExhibitUIOptions): ExhibitUI {
   const telemetryList = element('dl', 'telemetry__grid');
   const telemetryElements: TelemetryElements = {
     mode: addLabeledValue(telemetryList, 'Mode', 'telemetry__mode'),
-    frame: addLabeledValue(telemetryList, 'Frame', 'telemetry__frame'),
-    resolution: addLabeledValue(telemetryList, 'Internal', 'telemetry__resolution'),
+    geometry: addLabeledValue(telemetryList, 'Geometry', 'telemetry__geometry'),
+    precision: addLabeledValue(telemetryList, 'Precision tier', 'telemetry__precision'),
+    frame: addLabeledValue(telemetryList, 'Frame', 'telemetry__frame', true),
+    resolution: addLabeledValue(telemetryList, 'Internal', 'telemetry__resolution', true),
+    epsilon: addLabeledValue(telemetryList, 'Effective epsilon', 'telemetry__epsilon'),
+    pixelFootprint: addLabeledValue(telemetryList, 'Pixel footprint', 'telemetry__pixel-footprint'),
+    magnification: addLabeledValue(telemetryList, 'Magnification', 'telemetry__magnification'),
     samples: addLabeledValue(telemetryList, 'Samples', 'telemetry__samples'),
   };
   telemetry.append(telemetryHeader, telemetryList);
@@ -439,7 +754,6 @@ export function createExhibitUI(options: CreateExhibitUIOptions): ExhibitUI {
   }
 
   function setState(state: ApplicationState): void {
-    maximumSamples = state.settings.maxSamples;
     if (state.activePreset !== null) {
       lastPresetId = state.activePreset;
     }
@@ -471,15 +785,23 @@ export function createExhibitUI(options: CreateExhibitUIOptions): ExhibitUI {
     if (value === null) {
       telemetry.dataset.mode = 'idle';
       setText(telemetryElements.mode, 'Starting');
+      setText(telemetryElements.geometry, '\u2014');
+      setText(telemetryElements.precision, '\u2014');
       setText(telemetryElements.frame, '\u2014');
       setText(telemetryElements.resolution, '\u2014');
-      setText(telemetryElements.samples, `0 / ${maximumSamples.toLocaleString()}`);
+      setText(telemetryElements.epsilon, '\u2014');
+      setText(telemetryElements.pixelFootprint, '\u2014');
+      setText(telemetryElements.magnification, '\u2014');
+      setText(telemetryElements.samples, '0');
       return;
     }
 
     const modeLabel = value.mode === 'flight' ? 'Flight' : 'Converging';
     telemetry.dataset.mode = value.mode;
+    telemetry.dataset.geometry = value.geometryStatus;
     setText(telemetryElements.mode, modeLabel);
+    setText(telemetryElements.geometry, geometryStatusLabel(value.geometryStatus));
+    setText(telemetryElements.precision, precisionTierLabel(value.precisionTier));
     setText(
       telemetryElements.frame,
       value.completedFrameMs > 0
@@ -490,10 +812,162 @@ export function createExhibitUI(options: CreateExhibitUIOptions): ExhibitUI {
       telemetryElements.resolution,
       `${value.renderWidth.toLocaleString()} \u00d7 ${value.renderHeight.toLocaleString()} @ ${Math.round(value.renderScale * 100)}%`,
     );
+    setText(telemetryElements.epsilon, formatWorldScale(value.effectiveEpsilon));
+    setText(telemetryElements.pixelFootprint, formatWorldScale(value.pixelWorldSize));
+    setText(telemetryElements.magnification, formatMagnification(value.magnification));
+    setText(telemetryElements.samples, value.minimumSamples.toLocaleString());
+  }
+
+  function updateShotAmount(resetValue: boolean): void {
+    const shot = animationStudio.shot.value as ProceduralShotKind;
+    if (shot === 'orbit') {
+      setText(animationStudio.amountLabel, 'Orbit amount');
+      setText(animationStudio.amountHelp, 'Signed sweep in degrees.');
+      animationStudio.amount.min = '-720';
+      animationStudio.amount.max = '720';
+      animationStudio.amount.step = '1';
+      if (resetValue) {
+        animationStudio.amount.value = '180';
+      }
+      return;
+    }
+    if (shot === 'pan') {
+      setText(animationStudio.amountLabel, 'Pan amount');
+      setText(animationStudio.amountHelp, 'Signed distance in view widths.');
+      animationStudio.amount.min = '-4';
+      animationStudio.amount.max = '4';
+      animationStudio.amount.step = '0.05';
+      if (resetValue) {
+        animationStudio.amount.value = '0.5';
+      }
+      return;
+    }
+
+    setText(animationStudio.amountLabel, 'Zoom amount');
+    setText(animationStudio.amountHelp, 'Positive stops move closer.');
+    animationStudio.amount.min = '-8';
+    animationStudio.amount.max = '8';
+    animationStudio.amount.step = '0.25';
+    if (resetValue) {
+      animationStudio.amount.value = '2';
+    }
+  }
+
+  function updateAnimationControls(): void {
+    const rendering = isActiveAnimationProgress(animationProgress);
+    const busy = rendering || renderRequestPending;
+    const recordedSelected = animationStudio.source.value === 'recorded';
+    const recordedReady = recordingState.status === 'ready';
+
+    animationStudio.container.setAttribute('aria-busy', String(busy));
+    animationStudio.record.disabled =
+      !callbacks.onStartRecording
+      || recordingState.status === 'recording'
+      || recordActionPending
+      || rendering;
+    animationStudio.stop.disabled =
+      !callbacks.onStopRecording
+      || recordingState.status !== 'recording'
+      || recordActionPending;
+    animationStudio.source.disabled = busy;
+    animationStudio.shot.disabled = busy || recordedSelected;
+    animationStudio.duration.disabled = busy || recordedSelected;
+    animationStudio.amount.disabled = busy || recordedSelected;
+    animationStudio.proceduralFields.dataset.disabled = String(recordedSelected);
+    animationStudio.resolution.disabled = busy;
+    animationStudio.quality.disabled = busy;
+    animationStudio.render.disabled =
+      !callbacks.onRenderAnimation
+      || busy
+      || (recordedSelected && !recordedReady);
+    animationStudio.cancel.disabled = !callbacks.onCancelAnimation || !rendering;
+  }
+
+  function setCameraFrozen(frozen: boolean): void {
+    cameraFrozen = frozen;
+    shell.dataset.cameraFrozen = String(frozen);
+    freezeCameraButton.setAttribute('aria-pressed', String(frozen));
+    freezeCameraButton.setAttribute('aria-label', frozen ? 'Unfreeze camera' : 'Freeze camera');
+    freezeCameraButton.title = frozen
+      ? 'Unfreeze camera (F or gamepad A)'
+      : 'Freeze camera (F or gamepad A)';
+    setText(freezeCameraButton, frozen ? 'Camera frozen' : 'Freeze camera');
+  }
+
+  function setRecordingState(state: AnimationRecordingState): void {
+    recordingState = state;
+    recordActionPending = false;
+    animationStudio.recordingStatus.dataset.state = state.status;
+    animationStudio.recordedOption.disabled = state.status !== 'ready';
+
+    if (state.status === 'recording') {
+      const seconds = state.durationSeconds !== undefined
+        ? ` · ${state.durationSeconds.toFixed(1)} s`
+        : '';
+      const keyframes = state.keyframeCount !== undefined
+        ? ` · ${state.keyframeCount.toLocaleString()} points`
+        : '';
+      setText(animationStudio.recordingStatus, `Recording${seconds}${keyframes}`);
+    } else if (state.status === 'ready') {
+      const seconds = state.durationSeconds !== undefined
+        ? `${state.durationSeconds.toFixed(1)} s`
+        : 'Recorded';
+      const keyframes = state.keyframeCount !== undefined
+        ? ` · ${state.keyframeCount.toLocaleString()} points`
+        : '';
+      setText(animationStudio.recordingStatus, `${seconds}${keyframes} ready`);
+      animationStudio.source.value = 'recorded';
+    } else {
+      setText(animationStudio.recordingStatus, 'No recorded path');
+      if (animationStudio.source.value === 'recorded') {
+        animationStudio.source.value = 'procedural';
+      }
+    }
+
+    updateAnimationControls();
+  }
+
+  function setAnimationProgress(progress: AnimationProgress | null): void {
+    animationProgress = progress;
+    renderRequestPending = false;
+    const fraction = progress === null
+      ? 0
+      : Math.min(1, Math.max(0, Number.isFinite(progress.fraction) ? progress.fraction : 0));
+    animationStudio.progress.value = fraction;
+    animationStudio.progress.setAttribute('aria-valuetext', `${Math.round(fraction * 100)}%`);
     setText(
-      telemetryElements.samples,
-      `${value.minimumSamples.toLocaleString()} / ${maximumSamples.toLocaleString()}`,
+      animationStudio.progressStatus,
+      progress === null ? 'Ready to render' : animationProgressLabel(progress),
     );
+    updateAnimationControls();
+  }
+
+  function releaseOwnedAnimationVideoUrl(): void {
+    if (ownedAnimationVideoUrl !== null) {
+      URL.revokeObjectURL(ownedAnimationVideoUrl);
+      ownedAnimationVideoUrl = null;
+    }
+  }
+
+  function setAnimationVideo(source: AnimationVideoSource | null): void {
+    releaseOwnedAnimationVideoUrl();
+
+    if (source === null) {
+      animationStudio.video.pause();
+      animationStudio.video.removeAttribute('src');
+      animationStudio.download.removeAttribute('href');
+      animationStudio.videoRegion.hidden = true;
+      return;
+    }
+
+    const url = 'blob' in source ? URL.createObjectURL(source.blob) : source.url;
+    if ('blob' in source) {
+      ownedAnimationVideoUrl = url;
+    }
+    animationStudio.video.src = url;
+    animationStudio.download.href = url;
+    animationStudio.download.download = source.filename ?? 'mandelbulb-animation.webm';
+    animationStudio.videoRegion.hidden = false;
   }
 
   function setOverlay(value: ExhibitOverlay): void {
@@ -548,7 +1022,7 @@ export function createExhibitUI(options: CreateExhibitUIOptions): ExhibitUI {
 
   function setCapturePending(pending: boolean): void {
     capturePending = pending;
-    saveButton.disabled = pending;
+    saveButton.disabled = pending || !callbacks.onSaveImage;
     saveButton.setAttribute('aria-busy', String(pending));
     setText(saveButton, pending ? 'Saving\u2026' : 'Save PNG');
   }
@@ -607,11 +1081,139 @@ export function createExhibitUI(options: CreateExhibitUIOptions): ExhibitUI {
   });
 
   form.addEventListener('submit', (event) => event.preventDefault(), listenerOptions);
+  freezeCameraButton.addEventListener(
+    'click',
+    () => {
+      if (!callbacks.onToggleFreeze) {
+        return;
+      }
+      const next = !cameraFrozen;
+      setCameraFrozen(next);
+      callbacks.onToggleFreeze(next);
+      announce(next ? 'Camera frozen.' : 'Camera unfrozen.');
+    },
+    listenerOptions,
+  );
   resetCameraButton.addEventListener(
     'click',
     () => {
       callbacks.onResetCamera?.();
       announce('Camera reset.');
+    },
+    listenerOptions,
+  );
+  animationStudio.source.addEventListener('change', updateAnimationControls, listenerOptions);
+  animationStudio.shot.addEventListener(
+    'change',
+    () => updateShotAmount(true),
+    listenerOptions,
+  );
+  animationStudio.record.addEventListener(
+    'click',
+    () => {
+      if (!callbacks.onStartRecording || recordActionPending) {
+        return;
+      }
+      recordActionPending = true;
+      setText(animationStudio.recordingStatus, 'Starting recording…');
+      updateAnimationControls();
+      Promise.resolve()
+        .then(() => callbacks.onStartRecording?.())
+        .catch((error: unknown) => {
+          const message = error instanceof Error ? error.message : 'Recording could not start.';
+          setText(animationStudio.recordingStatus, message);
+          announce('Camera recording could not start.');
+        })
+        .finally(() => {
+          recordActionPending = false;
+          updateAnimationControls();
+        });
+    },
+    listenerOptions,
+  );
+  animationStudio.stop.addEventListener(
+    'click',
+    () => {
+      if (!callbacks.onStopRecording || recordActionPending) {
+        return;
+      }
+      recordActionPending = true;
+      setText(animationStudio.recordingStatus, 'Finishing recording…');
+      updateAnimationControls();
+      Promise.resolve()
+        .then(() => callbacks.onStopRecording?.())
+        .catch((error: unknown) => {
+          const message = error instanceof Error ? error.message : 'Recording could not be stopped.';
+          setText(animationStudio.recordingStatus, message);
+          announce('Camera recording could not be stopped.');
+        })
+        .finally(() => {
+          recordActionPending = false;
+          updateAnimationControls();
+        });
+    },
+    listenerOptions,
+  );
+  animationStudio.render.addEventListener(
+    'click',
+    () => {
+      if (!callbacks.onRenderAnimation || renderRequestPending) {
+        return;
+      }
+      const resolution = animationStudio.resolution.value as OfflineResolutionId;
+      const quality = animationStudio.quality.value as OfflineQualityId;
+      let request: AnimationStudioRenderRequest;
+
+      if (animationStudio.source.value === 'recorded') {
+        if (recordingState.status !== 'ready') {
+          setText(animationStudio.progressStatus, 'Record a camera path before rendering it.');
+          return;
+        }
+        request = { source: 'recorded', resolution, quality };
+      } else {
+        const durationSeconds = animationStudio.duration.valueAsNumber;
+        const amount = animationStudio.amount.valueAsNumber;
+        if (
+          !animationStudio.duration.reportValidity()
+          || !animationStudio.amount.reportValidity()
+          || !Number.isFinite(durationSeconds)
+          || !Number.isFinite(amount)
+        ) {
+          return;
+        }
+        request = {
+          source: 'procedural',
+          shot: animationStudio.shot.value as ProceduralShotKind,
+          durationSeconds,
+          amount,
+          resolution,
+          quality,
+        };
+      }
+
+      renderRequestPending = true;
+      setText(animationStudio.progressStatus, 'Starting offline render…');
+      updateAnimationControls();
+      Promise.resolve()
+        .then(() => callbacks.onRenderAnimation?.(request))
+        .catch((error: unknown) => {
+          const message = error instanceof Error ? error.message : 'The animation could not be rendered.';
+          setText(animationStudio.progressStatus, message);
+          announce('Animation render failed.');
+        })
+        .finally(() => {
+          renderRequestPending = false;
+          updateAnimationControls();
+        });
+    },
+    listenerOptions,
+  );
+  animationStudio.cancel.addEventListener(
+    'click',
+    () => {
+      callbacks.onCancelAnimation?.();
+      animationStudio.cancel.disabled = true;
+      setText(animationStudio.progressStatus, 'Cancelling render…');
     },
     listenerOptions,
   );
@@ -688,6 +1290,10 @@ export function createExhibitUI(options: CreateExhibitUIOptions): ExhibitUI {
     (event) => setPanelOpen(!event.matches),
     listenerOptions,
   );
+  updateShotAmount(false);
+  setCameraFrozen(false);
+  setRecordingState({ status: 'idle' });
+  setAnimationProgress(null);
   setState(initialState);
   setTelemetry(null);
 
@@ -698,10 +1304,15 @@ export function createExhibitUI(options: CreateExhibitUIOptions): ExhibitUI {
     setTelemetry,
     setOverlay,
     setCapturePending,
+    setCameraFrozen,
+    setRecordingState,
+    setAnimationProgress,
+    setAnimationVideo,
     setPanelOpen,
     announce,
     destroy(): void {
       abortController.abort();
+      releaseOwnedAnimationVideoUrl();
       shell.remove();
     },
   };
