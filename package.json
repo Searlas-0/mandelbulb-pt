@@ -29,5 +29,8 @@
     "typescript-eslint": "8.68.0",
     "vite": "8.2.2",
     "vitest": "4.1.11"
+  },
+  "dependencies": {
+    "mediabunny": "^1.55.3"
   }
 }
