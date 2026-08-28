@@ -8,7 +8,7 @@ import {
 import type { DyadicJSON, LabView } from '../state/types';
 import type { RenderRequest, Vec3 } from './types';
 
-export const TRACE_UNIFORM_SIZE = 19 * 16;
+export const TRACE_UNIFORM_SIZE = 20 * 16;
 // `PresentUniforms` contains an f32 followed by a vec3f. WGSL aligns the vec3
 // to 16 bytes, so the complete structure occupies two 16-byte slots.
 export const PRESENT_UNIFORM_SIZE = 32;
@@ -25,6 +25,9 @@ export interface TraceUniformContext {
   readonly tileY?: number;
   readonly offlineBatch?: number;
   readonly deepAvailable?: boolean;
+  /** Number of uploaded reference-orbit entries, including Z_0. */
+  readonly landscapeReferenceLength?: number;
+  readonly landscapeReferenceEnabled?: boolean;
 }
 export interface NormalizedTraceSettings {
   readonly power: number;
@@ -145,6 +148,13 @@ export function createTraceUniformData(
   const sceneScale = Math.max(2 ** -120, Math.min(2 ** 120, focusScaleApproximate));
   const worldScale = pose.distance * sceneScale;
   const landscape = request.scene.landscape;
+  const landscapeCoordinateLog2 = request.camera.log2Distance
+    + binaryScaleLog2(request.scene.focusScale)
+    + binaryScaleLog2(landscape.coordinateScale);
+  const landscapeCoordinateOctave = Math.floor(landscapeCoordinateLog2);
+  const landscapeCoordinateMantissa = 2 ** (
+    landscapeCoordinateLog2 - landscapeCoordinateOctave
+  );
 
   writeUvec4(uints, 0, context.width, context.height, sampleLow, context.phase);
   writeUvec4(uints, 1, fullWidth, fullHeight, context.tileX ?? 0, context.tileY ?? 0);
@@ -226,6 +236,14 @@ export function createTraceUniformData(
     focusScaleLog2,
   );
   writeVec4(floats, 18, ...landscape.focusWorld, 0);
+  writeVec4(
+    floats,
+    19,
+    landscapeCoordinateMantissa,
+    landscapeCoordinateOctave,
+    Math.max(0, Math.floor(context.landscapeReferenceLength ?? 0)),
+    context.landscapeReferenceEnabled ? 1 : 0,
+  );
 
   return buffer;
 }

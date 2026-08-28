@@ -135,6 +135,36 @@ describe('renderer uniform normalization and packing', () => {
     });
   });
 
+  it('keeps a deep landscape coordinate scale split into mantissa and octave', () => {
+    const request: RenderRequest = {
+      ...classicRequest(),
+      scene: {
+        ...PRESETS.classic.scene,
+        kind: 'mandelbrot-landscape',
+        focusScale: { octave: -640, fraction: -0.25 },
+        landscape: {
+          ...PRESETS.classic.scene.landscape,
+          coordinateScale: { octave: -3, fraction: 0.125 },
+        },
+      },
+    };
+    const floats = new Float32Array(createTraceUniformData(request, {
+      width: 800,
+      height: 600,
+      sampleIndex: 0,
+      phase: 0,
+      deepAvailable: true,
+      landscapeReferenceLength: 129,
+      landscapeReferenceEnabled: true,
+    }));
+    const deep = slot(floats, 19);
+    const expectedLog2 = request.camera.log2Distance - 640.25 - 2.875;
+
+    expect(deep[0]).toBeCloseTo(2 ** (expectedLog2 - Math.floor(expectedLog2)), 6);
+    expect(deep[1]).toBe(Math.floor(expectedLog2));
+    expect(deep.slice(2)).toEqual([129, 1]);
+  });
+
   it('uses cheap flight limits and grows settled geometry quality near surfaces', () => {
     const flight = resolveTraceConfiguration(classicRequest('flight'), {
       width: 1_920,

@@ -8,11 +8,39 @@ import {
   type Complex,
 } from './complex';
 import { estimateMandelbrotExteriorDistance } from './mandelbrot';
-import type { DyadicJSON } from './scale';
+import type { BinaryScale, DyadicJSON } from './scale';
 
 export interface DyadicComplexJSON {
   readonly real: DyadicJSON;
   readonly imaginary: DyadicJSON;
+}
+
+/** Exact dyadic world scale or normalized logarithmic scale. */
+export type ReferenceOrbitScale = DyadicJSON | BinaryScale;
+
+export interface SplitFloat32ReferenceOrbit {
+  /** `real.high, real.low, imaginary.high, imaginary.low` for each Z_n. */
+  readonly valuesHiLo: Float32Array;
+  /** The same four-lane layout for dZ_n/dc. */
+  readonly derivativesHiLo: Float32Array;
+  readonly componentsPerSample: 4;
+}
+
+export type ReferenceOrbitTermination =
+  | 'iteration-limit'
+  | 'escaped'
+  | 'numeric-bound';
+
+export interface ReferenceOrbitMetadata {
+  readonly backend: 'fixed-point-bigint';
+  readonly precisionBits: number;
+  readonly guardBits: number;
+  readonly centerRounded: boolean;
+  readonly termination: ReferenceOrbitTermination;
+  readonly escapedAt: number | null;
+  readonly escapeRadius: number;
+  readonly cacheKey: string;
+  readonly cacheHit: boolean;
 }
 
 /** Transfer-friendly reference-orbit data suitable for production by a worker. */
@@ -24,17 +52,31 @@ export interface MandelbrotReferenceOrbit {
   /** Includes dZ_0/dc at index zero. */
   readonly derivatives: readonly Complex[];
   readonly completeIterations: number;
+  /** GPU-ready double-single samples, present for deep reference providers. */
+  readonly splitFloat32?: SplitFloat32ReferenceOrbit;
+  readonly metadata?: ReferenceOrbitMetadata;
 }
 
 export interface ReferenceOrbitRequest {
   readonly center: DyadicComplexJSON;
   readonly maxIterations: number;
+  /** Used to derive enough fixed-point precision for the requested chart depth. */
+  readonly scale?: ReferenceOrbitScale;
+  /** Additional lower bound on the provider's chosen binary precision. */
+  readonly precisionBits?: number;
+  readonly escapeRadius?: number;
   readonly signal?: AbortSignal;
 }
 
 /** Host hook for an arbitrary-precision worker or service. */
 export interface ReferenceOrbitProvider {
   buildReferenceOrbit(request: ReferenceOrbitRequest): Promise<MandelbrotReferenceOrbit>;
+}
+
+export interface CachedReferenceOrbitProvider extends ReferenceOrbitProvider {
+  /** Synchronous cache-only lookup; never starts reference construction. */
+  getCachedReferenceOrbit(request: ReferenceOrbitRequest): MandelbrotReferenceOrbit | null;
+  clearCache(): void;
 }
 
 export type PerturbationClassification =

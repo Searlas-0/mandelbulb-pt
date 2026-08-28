@@ -36,6 +36,9 @@ struct TraceUniforms {
   // x: height, y: chart mantissa, z: chart octave, w: focus log2
   landscape_shape: vec4f,
   landscape_focus_world: vec4f,
+  // x: deep coordinate mantissa, y: deep coordinate octave,
+  // z: uploaded reference samples, w: perturbation enabled
+  deep_landscape: vec4f,
 };
 
 struct DistanceResult {
@@ -101,6 +104,12 @@ struct DS3 {
   z: DS,
 };
 
+/** Complex number represented as value times two to the exponent. */
+struct ScaledComplex {
+  value: vec2f,
+  exponent: f32,
+};
+
 @group(0) @binding(0) var<uniform> uniforms: TraceUniforms;
 @group(0) @binding(1) var<storage, read_write> history: array<vec4f>;
 // x: local ray distance (-1 for miss), y: trap, z: iterations,
@@ -111,6 +120,9 @@ struct DS3 {
 // Running luminance mean/M2 and three transport AOV means.
 @group(0) @binding(5) var<storage, read_write> moments: array<vec4f>;
 @group(0) @binding(6) var<storage, read_write> transport_aov: array<vec4f>;
+// Exact-center Mandelbrot reference samples packed as
+// (real.hi, real.lo, imaginary.hi, imaginary.lo).
+@group(0) @binding(7) var<storage, read> landscape_reference: array<vec4f>;
 
 fn ds_from(value: f32) -> DS {
   return DS(value, 0.0);
@@ -267,6 +279,61 @@ fn complex_power(value: vec2f, power: u32) -> vec2f {
     base = complex_multiply(base, base);
   }
   return result;
+}
+
+fn scaled_zero() -> ScaledComplex {
+  return ScaledComplex(vec2f(0.0), 0.0);
+}
+
+fn scaled_normalize(value: vec2f, exponent: f32) -> ScaledComplex {
+  let magnitude = max(abs(value.x), abs(value.y));
+  if (!(magnitude > 0.0)) {
+    return scaled_zero();
+  }
+  let shift = floor(log2(magnitude));
+  return ScaledComplex(value * exp2(-shift), exponent + shift);
+}
+
+fn scaled_add(a: ScaledComplex, b: ScaledComplex) -> ScaledComplex {
+  if (!(max(abs(a.value.x), abs(a.value.y)) > 0.0)) {
+    return b;
+  }
+  if (!(max(abs(b.value.x), abs(b.value.y)) > 0.0)) {
+    return a;
+  }
+  let exponent = max(a.exponent, b.exponent);
+  let a_shift = clamp(a.exponent - exponent, -126.0, 0.0);
+  let b_shift = clamp(b.exponent - exponent, -126.0, 0.0);
+  return scaled_normalize(
+    a.value * exp2(a_shift) + b.value * exp2(b_shift),
+    exponent
+  );
+}
+
+fn scaled_complex_multiply(a: ScaledComplex, b: ScaledComplex) -> ScaledComplex {
+  return scaled_normalize(complex_multiply(a.value, b.value), a.exponent + b.exponent);
+}
+
+fn scaled_multiply_vec(a: ScaledComplex, b: vec2f) -> ScaledComplex {
+  return scaled_normalize(complex_multiply(a.value, b), a.exponent);
+}
+
+fn scaled_reference(index: u32) -> ScaledComplex {
+  let packed = landscape_reference[index];
+  return scaled_add(
+    scaled_normalize(packed.xz, 0.0),
+    scaled_normalize(packed.yw, 0.0)
+  );
+}
+
+fn scaled_multiply_reference(value: ScaledComplex, packed: vec4f) -> ScaledComplex {
+  let high = scaled_multiply_vec(value, packed.xz);
+  let low = scaled_multiply_vec(value, packed.yw);
+  return scaled_add(high, low);
+}
+
+fn scaled_log2_magnitude(value: ScaledComplex) -> f32 {
+  return value.exponent + log2(max(length(value.value), 1e-30));
 }
 
 fn power_map_f32(value: vec3f, power: u32) -> vec3f {
@@ -442,6 +509,72 @@ fn mandelbrot_orbit(c: vec2f) -> DistanceResult {
   return DistanceResult(log2(estimate), estimate, f32(iteration), 2.0);
 }
 
+/**
+ * Deep Mandelbrot evaluation about an exact host-built reference orbit.
+ * The perturbation and derivative carry an explicit base-two exponent, so a
+ * viewport delta such as 2^-800 never has to exist as a denormal GPU float.
+ */
+fn mandelbrot_perturbation(local_xy: vec2f) -> DistanceResult {
+  let reference_length = u32(max(uniforms.deep_landscape.z, 0.0));
+  if (uniforms.deep_landscape.w < 0.5 || reference_length < 2u) {
+    let coordinate_scale = landscape_coordinate_scale();
+    return mandelbrot_orbit(uniforms.landscape_focus.xy + local_xy * coordinate_scale);
+  }
+
+  let delta_c = scaled_normalize(
+    local_xy * uniforms.deep_landscape.x,
+    uniforms.deep_landscape.y
+  );
+  var delta = scaled_zero();
+  var actual = scaled_zero();
+  var derivative = scaled_zero();
+  var iteration = 0u;
+  let iteration_limit = min(uniforms.limits.x, reference_length - 1u);
+
+  for (var i = 0u; i < MAX_FRACTAL_ITERATIONS; i = i + 1u) {
+    if (i >= iteration_limit) {
+      break;
+    }
+    // D_(n+1) = 2 z_n D_n + 1, evaluated in exponent-scaled form.
+    derivative = scaled_add(
+      scaled_multiply_vec(scaled_complex_multiply(actual, derivative), vec2f(2.0, 0.0)),
+      scaled_normalize(vec2f(1.0, 0.0), 0.0)
+    );
+
+    // delta_(n+1) = 2 Z_n delta_n + delta_n^2 + delta_c.
+    let reference_z = landscape_reference[i];
+    let linear = scaled_multiply_vec(
+      scaled_multiply_reference(delta, reference_z),
+      vec2f(2.0, 0.0)
+    );
+    delta = scaled_add(
+      scaled_add(linear, scaled_complex_multiply(delta, delta)),
+      delta_c
+    );
+    actual = scaled_add(scaled_reference(i + 1u), delta);
+    iteration = i + 1u;
+
+    let radius_log2 = scaled_log2_magnitude(actual);
+    if (radius_log2 > 4.0) {
+      let derivative_log2 = scaled_log2_magnitude(derivative);
+      let log_distance = -1.0 + radius_log2
+        + log2(max(radius_log2 * 0.6931471805599453, 1e-30))
+        - derivative_log2;
+      return DistanceResult(log_distance, 0.0, f32(iteration), 2.0);
+    }
+  }
+
+  // A completed non-escaping reference is a bounded result. A reference that
+  // ended early is reported separately so Render Lab never implies proof.
+  let complete = iteration >= uniforms.limits.x;
+  return DistanceResult(
+    uniforms.deep_landscape.y - 32.0,
+    0.0,
+    f32(iteration),
+    select(4.0, 3.0, complete)
+  );
+}
+
 fn landscape_coordinate_scale() -> f32 {
   let chart = uniforms.landscape_shape.y * exp2(clamp(uniforms.landscape_shape.z, -120.0, 120.0));
   return max(abs(chart * uniforms.camera_pivot_hi_scale.w), 1e-38);
@@ -449,17 +582,28 @@ fn landscape_coordinate_scale() -> f32 {
 
 fn landscape_chart(local_xy: vec2f) -> DistanceResult {
   let coordinate_scale = landscape_coordinate_scale();
-  let c = uniforms.landscape_focus.xy + local_xy * coordinate_scale;
-  let orbit = mandelbrot_orbit(c);
+  let use_perturbation = uniforms.deep_landscape.w >= 0.5;
+  var orbit: DistanceResult;
+  if (use_perturbation) {
+    orbit = mandelbrot_perturbation(local_xy);
+  } else {
+    orbit = mandelbrot_orbit(uniforms.landscape_focus.xy + local_xy * coordinate_scale);
+  }
   let q_near = uniforms.landscape_focus.z;
   let q_far = max(q_near + 0.25, uniforms.landscape_focus.w);
-  let normalized_log_distance = orbit.distance - log2(coordinate_scale);
+  let coordinate_log2 = select(
+    log2(coordinate_scale),
+    log2(max(uniforms.deep_landscape.x, 1e-30)) + uniforms.deep_landscape.y,
+    use_perturbation
+  );
+  let normalized_log_distance = orbit.distance - coordinate_log2;
   let t = (q_far - normalized_log_distance) / (q_far - q_near);
   let profile = select(quintic_smooth(t), 1.0, orbit.escaped != 2.0);
   // The focus is vertically pinned to zero. This is a scale-normalized chart,
   // not a fixed Euclidean embedding of the Mandelbrot set.
   let height = uniforms.landscape_shape.x * (profile - 1.0);
-  return DistanceResult(height, orbit.trap / coordinate_scale, orbit.iterations, orbit.escaped);
+  let normalized_estimate = exp2(clamp(normalized_log_distance, -120.0, 120.0));
+  return DistanceResult(height, normalized_estimate, orbit.iterations, orbit.escaped);
 }
 
 fn scene_signed_field(local_point: vec3f) -> f32 {
@@ -997,6 +1141,7 @@ fn lab_color(pixel: vec2u, beauty: vec3f) -> vec3f {
     if (detail.y == 1.0) { return vec3f(0.18, 0.78, 0.42); }
     if (detail.y == 2.0) { return vec3f(0.2, 0.55, 1.0); }
     if (detail.y == 3.0) { return vec3f(0.95, 0.57, 0.15); }
+    if (detail.y == 4.0) { return vec3f(0.95, 0.2, 0.62); }
     return vec3f(0.42);
   }
   if (view == 8u) { return heat_map(detail.z / max(f32(uniforms.limits.y), 1.0)); }

@@ -194,3 +194,49 @@ test('renders the exhibit, applies controls and presets, and exports a PNG', asy
   expect(consoleErrors).toEqual([]);
   expect(pageErrors).toEqual([]);
 });
+
+test('resolves a deep Mandelbrot landscape through the settled reference path', async ({ page }) => {
+  const pageErrors: string[] = [];
+  const consoleErrors: string[] = [];
+  page.on('pageerror', (error) => pageErrors.push(error.message));
+  page.on('console', (message) => {
+    if (message.type() === 'error') {
+      consoleErrors.push(message.text());
+    }
+  });
+  await page.setViewportSize({ width: 320, height: 240 });
+  await page.goto('/');
+
+  const availability = await probeWebGPU(page);
+  test.skip(!availability.available, availability.reason);
+  const canvas = page.locator('canvas');
+  await expect(page.locator('.render-overlay')).toHaveAttribute('data-kind', 'hidden', {
+    timeout: 60_000,
+  });
+
+  const panelToggle = page.getByRole('button', { name: 'Controls', exact: true });
+  if ((await panelToggle.getAttribute('aria-expanded')) !== 'true') {
+    await panelToggle.click();
+  }
+  await page.getByLabel('Implicit scene').selectOption('mandelbrot-landscape');
+  await page.getByLabel('Wheel behavior').selectOption('magnify-focus');
+  await expect(canvas).toHaveAccessibleName(
+    'Interactive path-traced Mandelbrot Landscape viewport',
+  );
+
+  // Twenty octaves crosses the direct-f32 threshold and requests an exact
+  // fixed-point reference orbit once interaction settles.
+  await canvas.dispatchEvent('wheel', { deltaY: -9_600, deltaMode: 0 });
+  await expect(canvas).toHaveAttribute('data-mode', 'converging', { timeout: 60_000 });
+  await expect(canvas).toHaveAttribute('data-geometry', 'full', { timeout: 60_000 });
+  await expect(canvas).toHaveAttribute('data-precision', /deep|limit/, { timeout: 60_000 });
+
+  await page.getByText('Render Lab', { exact: true }).click();
+  await page.locator('.control-panel__close').click();
+  await canvas.click({ position: { x: 160, y: 120 }, modifiers: ['Shift'] });
+  await expect(page.locator('.lab-drawer__inspection')).not.toContainText('Tracing selected', {
+    timeout: 60_000,
+  });
+  expect(consoleErrors).toEqual([]);
+  expect(pageErrors).toEqual([]);
+});

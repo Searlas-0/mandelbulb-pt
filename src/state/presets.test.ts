@@ -83,4 +83,19 @@ describe('presets', () => {
     expect(listener).toHaveBeenCalledTimes(2);
     expect(store.state.activePreset).toBeNull();
   });
+
+  it('does not discard converged light paths for explorer-only scene controls', () => {
+    const store = new ApplicationStateStore();
+
+    expect(store.patchScene({ labView: 'normal' })).toBe('presentation');
+    expect(store.patchScene({ denoiserEnabled: false })).toBe('presentation');
+    expect(store.patchScene({ wheelBehavior: 'magnify-focus' })).toBe('presentation');
+    expect(store.patchScene({ explorerScale: { octave: -8, fraction: 0 } })).toBe(
+      'presentation',
+    );
+    expect(store.patchScene({ lightingMode: 'cave-headlamp' })).toBe('radiance');
+    expect(store.patchScene({ focusScale: { octave: -1, fraction: 0 } })).toBe(
+      'geometry',
+    );
+  });
 });

@@ -16,7 +16,7 @@ export const DEFAULT_SCENE: SceneState = {
   compositionGuide: 'none',
   landscape: {
     focusReal: { coefficient: '-743643887037151', exponent2: -50 },
-    focusImaginary: { coefficient: '131825904205330', exponent2: -50 },
+    focusImaginary: { coefficient: '65912952102665', exponent2: -49 },
     focusWorld: [0, 0, 0],
     coordinateScale: { octave: -1, fraction: 0 },
     qNear: -8,

@@ -9,7 +9,6 @@ import {
   exactVec3FromNumber,
   legacyCameraToV2,
   MIN_LOG2_DISTANCE,
-  numberToDyadic,
   proximitySpeedScale,
   resolveSlidingCollision,
   retargetCamera,
@@ -17,6 +16,11 @@ import {
   subtractVec3,
   type CameraScaleGesture,
 } from './camera';
+import {
+  addLocalNumberToDyadic,
+  dyadicFromJSON,
+  dyadicToJSON,
+} from './fractal';
 import {
   AppliedCameraPathRecorderV2,
   cameraPathV2ToV1,
@@ -146,6 +150,8 @@ const ui = createExhibitUI({
           ? 'escaped exterior'
           : inspection.classification === 3
             ? 'iteration-capped bounded'
+            : inspection.classification === 4
+              ? 'reference exhausted; proxy only'
             : 'unclassified';
       ui.setPixelInspection([
         `pixel (${inspection.pixel[0]}, ${inspection.pixel[1]})`,
@@ -256,7 +262,7 @@ window.addEventListener('pagehide', disposeApplication, {
 ui.setOverlay({
   kind: 'loading',
   title: 'Building the light transport pipeline',
-  message: 'Compiling the Mandelbulb distance estimator and path tracer on your GPU.',
+  message: 'Compiling the fractal distance estimators and path tracer on your GPU.',
 });
 
 void initializeRenderer();
@@ -280,18 +286,22 @@ function handleScaleGesture(gesture: CameraScaleGesture): void {
   if (gesture.behavior === 'magnify-focus' && gesture.focus !== null) {
     const focus = [...gesture.focus] as [number, number, number];
     if (scene.kind === 'mandelbrot-landscape') {
-      const chartScale = binaryScaleApproximate(scene.landscape.coordinateScale)
-        * binaryScaleApproximate(scene.focusScale);
-      const real = approximateDyadic(scene.landscape.focusReal)
-        + (focus[0] - before.camera.pivot[0]) * chartScale;
-      const imaginary = approximateDyadic(scene.landscape.focusImaginary)
-        + (focus[1] - before.camera.pivot[1]) * chartScale;
+      const focusReal = dyadicToJSON(addLocalNumberToDyadic(
+        dyadicFromJSON(scene.landscape.focusReal),
+        focus[0] - before.camera.pivot[0],
+        scene.landscape.coordinateScale,
+      ));
+      const focusImaginary = dyadicToJSON(addLocalNumberToDyadic(
+        dyadicFromJSON(scene.landscape.focusImaginary),
+        focus[1] - before.camera.pivot[1],
+        scene.landscape.coordinateScale,
+      ));
       scene = {
         ...scene,
         landscape: {
           ...scene.landscape,
-          focusReal: numberToDyadic(real),
-          focusImaginary: numberToDyadic(imaginary),
+          focusReal,
+          focusImaginary,
           focusWorld: focus,
         },
       };
@@ -321,7 +331,8 @@ function handleScaleGesture(gesture: CameraScaleGesture): void {
 
 function constrainCameraMovement(previous: CameraState, requested: CameraState): CameraState {
   const explorerScale = binaryScaleApproximate(store.state.scene.explorerScale);
-  const motionScale = Math.max(2 ** -40, Math.min(1, explorerScale));
+  const focusScale = binaryScaleApproximate(store.state.scene.focusScale);
+  const motionScale = Math.max(2 ** -40, Math.min(1, explorerScale, focusScale));
   let displacement = scaleVec3(subtractVec3(requested.pivot, previous.pivot), motionScale);
   const plane = latestSurfacePlane;
   if (plane === null) {
@@ -361,15 +372,6 @@ function constrainCameraMovement(previous: CameraState, requested: CameraState):
     ...requested,
     pivot: addVec3(previous.pivot, collision.appliedDisplacement),
   };
-}
-
-function approximateDyadic(value: { coefficient: string; exponent2: number }): number {
-  try {
-    return Number(BigInt(value.coefficient))
-      * 2 ** Math.max(-1_074, Math.min(1_023, value.exponent2));
-  } catch {
-    return 0;
-  }
 }
 
 function scheduleFrame(): void {
@@ -625,7 +627,7 @@ async function initializeRenderer(): Promise<void> {
   ui.setOverlay({
     kind: 'loading',
     title: 'Building the light transport pipeline',
-    message: 'Compiling the Mandelbulb distance estimator and path tracer on your GPU.',
+    message: 'Compiling the fractal distance estimators and path tracer on your GPU.',
   });
 
   if (!WebGPURenderer.isSupported()) {

@@ -905,6 +905,12 @@ export function createExhibitUI(options: CreateExhibitUIOptions): ExhibitUI {
     denoiser.checked = state.scene.denoiserEnabled;
     guide.value = state.scene.compositionGuide;
     compositionOverlay.dataset.guide = state.scene.compositionGuide;
+    const sceneName = state.scene.kind === 'mandelbulb'
+      ? 'Mandelbulb'
+      : 'Mandelbrot Landscape';
+    setText(title, sceneName);
+    canvas.setAttribute('aria-label', `Interactive path-traced ${sceneName} viewport`);
+    panel.setAttribute('aria-label', `${sceneName} controls`);
 
     presetButtons.forEach((card, presetId) => {
       const active = state.activePreset === presetId;

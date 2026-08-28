@@ -97,19 +97,17 @@ export class ApplicationStateStore {
       return 'none';
     }
     const previous = cloneApplicationState(this.current);
-    const presentationOnly =
-      this.current.scene.labView !== nextScene.labView
-      || this.current.scene.denoiserEnabled !== nextScene.denoiserEnabled
-      || this.current.scene.compositionGuide !== nextScene.compositionGuide;
     const structuralChange =
       this.current.scene.kind !== nextScene.kind
       || JSON.stringify(this.current.scene.focusScale) !== JSON.stringify(nextScene.focusScale)
       || JSON.stringify(this.current.scene.landscape) !== JSON.stringify(nextScene.landscape);
+    const radianceChange =
+      this.current.scene.lightingMode !== nextScene.lightingMode;
     const invalidation: InvalidationKind = structuralChange
       ? 'geometry'
-      : presentationOnly
-        ? 'presentation'
-        : 'radiance';
+      : radianceChange
+        ? 'radiance'
+        : 'presentation';
     this.current = {
       settings: cloneSettings(this.current.settings),
       camera: cloneCamera(this.current.camera),
