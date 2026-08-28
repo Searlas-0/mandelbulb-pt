@@ -58,4 +58,9 @@ export interface Telemetry {
   renderHeight: number;
   renderScale: number;
   minimumSamples: number;
+  geometryStatus: 'preview' | 'building' | 'full';
+  precisionTier: 'f32' | 'deep' | 'limit' | 'deep-unavailable';
+  effectiveEpsilon: number;
+  pixelWorldSize: number;
+  magnification: number;
 }

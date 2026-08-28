@@ -6,6 +6,7 @@ export {
 } from './types';
 export type {
   CaptureOptions,
+  GeometryStatus,
   RendererCamera,
   RendererMode,
   RendererOptions,
@@ -14,10 +15,16 @@ export type {
   RendererTelemetry,
   RenderFrameResult,
   RenderRequest,
+  SurfacePick,
+  TiledFrameOptions,
+  TiledFrameProgress,
   Vec3,
 } from './types';
 export {
+  clamp,
+  createGeometrySignature,
   createPresentUniformData,
+  createRadianceSignature,
   createTraceSignature,
   createTraceUniformData,
   fitRenderSize,
@@ -25,5 +32,19 @@ export {
   normalizeTraceSettings,
   parseHexColor,
   PRESENT_UNIFORM_SIZE,
+  resolveTraceConfiguration,
   TRACE_UNIFORM_SIZE,
 } from './uniforms';
+export type {
+  NormalizedTraceSettings,
+  ResolvedTraceConfiguration,
+  TraceUniformContext,
+} from './uniforms';
+export {
+  computePrecisionPolicy,
+  minimumResolvableDistance,
+  splitFloat64,
+  splitVec3,
+  ulpAtMagnitude,
+} from './precision';
+export type { PrecisionPolicy, PrecisionTier } from './precision';

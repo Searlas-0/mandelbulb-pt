@@ -1,13 +1,9 @@
-import type { CameraState, RenderSettings, RendererMode } from '../state/types';
+import type { CameraState, RenderSettings, RendererMode, Vec3 } from '../state/types';
+import type { PrecisionTier } from './precision';
 
 export type { RendererMode, Vec3 } from '../state/types';
 
-/**
- * The renderer deliberately accepts a structural subset of the application
- * camera state. Orbit angles and navigation speed are UI concerns; only the
- * resulting look-at frame is sent to the GPU.
- */
-export type RendererCamera = Pick<CameraState, 'position' | 'target'>;
+export type RendererCamera = Readonly<CameraState>;
 
 /**
  * Structural renderer boundary. The application RenderSettings object can be
@@ -32,8 +28,15 @@ export interface RenderFrameResult {
   readonly width: number;
   readonly height: number;
   readonly gpuLatencyMs: number;
-  readonly reason?: 'busy' | 'sample-limit';
+  readonly geometryStatus: GeometryStatus;
+  readonly precisionTier: PrecisionTier;
+  readonly effectiveEpsilon: number;
+  readonly pixelWorldSize: number;
+  readonly magnification: number;
+  readonly reason?: 'busy';
 }
+
+export type GeometryStatus = 'preview' | 'building' | 'full';
 
 export interface RendererTelemetry {
   readonly mode: RendererMode;
@@ -43,6 +46,12 @@ export interface RendererTelemetry {
   readonly samples: number;
   readonly gpuLatencyMs: number;
   readonly busy: boolean;
+  readonly geometryStatus: GeometryStatus;
+  readonly precisionTier: PrecisionTier;
+  readonly effectiveEpsilon: number;
+  readonly pixelWorldSize: number;
+  readonly magnification: number;
+  readonly deepPrecisionAvailable: boolean;
 }
 
 export type RendererStatus =
@@ -61,6 +70,31 @@ export interface CaptureOptions {
   /** Overrides the exposure used by the most recently rendered frame. */
   readonly exposure?: number;
   readonly type?: 'image/png';
+}
+
+export interface SurfacePick {
+  /** World-space distance along the current center ray. */
+  readonly distance: number;
+  readonly normal: Vec3;
+}
+
+export interface TiledFrameProgress {
+  readonly tileIndex: number;
+  readonly tileCount: number;
+  readonly completedSamples: number;
+  readonly totalSamples: number;
+}
+
+export interface TiledFrameOptions {
+  readonly width: number;
+  readonly height: number;
+  readonly samplesPerPixel: number;
+  readonly maxIterations: number;
+  readonly maxSteps: number;
+  readonly maxBounces: number;
+  readonly tileSize?: number;
+  readonly signal?: AbortSignal;
+  readonly onProgress?: (progress: TiledFrameProgress) => void;
 }
 
 export class RendererUnavailableError extends Error {

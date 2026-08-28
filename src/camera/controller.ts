@@ -302,6 +302,22 @@ export class CameraController {
     return typeof document !== 'undefined' && document.pointerLockElement === this.element;
   }
 
+  /** Updates the numerical dolly stop and clamps an already closer camera. */
+  setDollyBounds(bounds: LogDollyBounds): void {
+    if ('minLog2Distance' in bounds) {
+      this.dollyBounds.minLog2Distance = bounds.minLog2Distance;
+    }
+    if ('maxLog2Distance' in bounds) {
+      this.dollyBounds.maxLog2Distance = bounds.maxLog2Distance;
+    }
+    const next = applyLogDolly(this.camera, 0, this.dollyBounds);
+    if (!cameraStatesEqual(next, this.camera)) {
+      this.camera = next;
+      this.pendingCenterPick = null;
+      this.emitChange('dolly');
+    }
+  }
+
   setState(camera: CameraState, useAsReset = false): void {
     this.camera = cloneCamera(camera);
     this.pendingCenterPick = null;

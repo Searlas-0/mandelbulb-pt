@@ -1,48 +1,75 @@
+import { getCameraPose } from '../camera';
 import { CAPTURE_SHADER, PRESENT_SHADER, TRACE_SHADER } from '../shaders';
 import {
+  createGeometrySignature,
   createPresentUniformData,
-  createTraceSignature,
+  createRadianceSignature,
   createTraceUniformData,
   fitRenderSize,
   normalizeTraceSettings,
   PRESENT_UNIFORM_SIZE,
+  resolveTraceConfiguration,
   TRACE_UNIFORM_SIZE,
+  type TraceUniformContext,
 } from './uniforms';
 import {
   RendererAllocationError,
   RendererUnavailableError,
   ShaderCompilationError,
   type CaptureOptions,
+  type GeometryStatus,
   type RenderFrameResult,
   type RendererMode,
   type RendererOptions,
   type RendererTelemetry,
   type RenderRequest,
+  type SurfacePick,
+  type TiledFrameOptions,
 } from './types';
+import type { PrecisionPolicy } from './precision';
 
 interface PipelineSet {
   readonly progressive: GPUComputePipeline;
+  readonly offline: GPUComputePipeline;
   readonly flight: GPUComputePipeline;
+  readonly geometry: GPUComputePipeline;
+  readonly shadeCached: GPUComputePipeline;
   readonly clear: GPUComputePipeline;
+  readonly precisionTest: GPUComputePipeline;
   readonly present: GPURenderPipeline;
   readonly capture: GPUComputePipeline;
 }
-
 interface ResourceSet {
   readonly history: GPUBuffer;
+  readonly geometry: GPUBuffer;
   readonly display: GPUTexture;
   readonly displayView: GPUTextureView;
   readonly traceUniform: GPUBuffer;
   readonly presentUniform: GPUBuffer;
   readonly progressiveBindGroup: GPUBindGroup;
+  readonly offlineBindGroup: GPUBindGroup;
   readonly flightBindGroup: GPUBindGroup;
+  readonly geometryBindGroup: GPUBindGroup;
+  readonly shadeCachedBindGroup: GPUBindGroup;
   readonly clearBindGroup: GPUBindGroup;
   readonly presentBindGroup: GPUBindGroup;
 }
 
 const WORKGROUP_SIZE = 8;
 const PHASE_GRID_SIZE = 2;
-const HISTORY_BYTES_PER_PIXEL = 4 * Float32Array.BYTES_PER_ELEMENT;
+const RECORD_BYTES_PER_PIXEL = 4 * Float32Array.BYTES_PER_ELEMENT;
+const DEFAULT_TILE_SIZE = 512;
+const OFFLINE_SAMPLE_BATCH = 4;
+
+const DEFAULT_PRECISION: PrecisionPolicy = {
+  tier: 'f32',
+  pixelWorldSize: 1,
+  precisionFloorWorld: 2 ** -19,
+  precisionFloorLocal: 2 ** -19,
+  magnification: 1,
+  f32Ulp: 2 ** -23,
+  deepUlp: 2 ** -44,
+};
 
 export class WebGPURenderer {
   private readonly canvas: HTMLCanvasElement;
@@ -62,11 +89,18 @@ export class WebGPURenderer {
   private phase = 0;
   private samples = 0;
   private generation = 0;
-  private needsClear = true;
+  private geometryReady = false;
+  private radianceDirty = false;
+  private needsHistoryClear = true;
+  private needsDisplayClear = true;
   private lastMode: RendererMode = 'flight';
-  private lastTraceSignature = '';
+  private lastGeometrySignature = '';
+  private lastRadianceSignature = '';
   private lastExposure = 1;
+  private lastRequest: RenderRequest | null = null;
+  private lastPrecision: PrecisionPolicy = DEFAULT_PRECISION;
   private latencyMs = 0;
+  private deepPrecisionAvailable = false;
 
   public constructor(canvas: HTMLCanvasElement, options: RendererOptions = {}) {
     this.canvas = canvas;
@@ -77,7 +111,10 @@ export class WebGPURenderer {
     return typeof navigator !== 'undefined' && navigator.gpu !== undefined;
   }
 
-  public static async create(canvas: HTMLCanvasElement, options: RendererOptions = {}): Promise<WebGPURenderer> {
+  public static async create(
+    canvas: HTMLCanvasElement,
+    options: RendererOptions = {},
+  ): Promise<WebGPURenderer> {
     const renderer = new WebGPURenderer(canvas, options);
     await renderer.initialize();
     return renderer;
@@ -95,6 +132,10 @@ export class WebGPURenderer {
     return [this.width, this.height];
   }
 
+  public get supportsDeepPrecision(): boolean {
+    return this.deepPrecisionAvailable;
+  }
+
   public get telemetry(): RendererTelemetry {
     return {
       mode: this.lastMode,
@@ -104,7 +145,20 @@ export class WebGPURenderer {
       samples: this.samples,
       gpuLatencyMs: this.latencyMs,
       busy: this.busy,
+      geometryStatus: this.geometryStatus,
+      precisionTier: this.lastPrecision.tier,
+      effectiveEpsilon: this.lastPrecision.precisionFloorWorld,
+      pixelWorldSize: this.lastPrecision.pixelWorldSize,
+      magnification: this.lastPrecision.magnification,
+      deepPrecisionAvailable: this.deepPrecisionAvailable,
     };
+  }
+
+  private get geometryStatus(): GeometryStatus {
+    if (this.lastMode === 'flight') {
+      return 'preview';
+    }
+    return this.geometryReady ? 'full' : 'building';
   }
 
   public async initialize(): Promise<void> {
@@ -136,47 +190,16 @@ export class WebGPURenderer {
     }
   }
 
-  /**
-   * Resize using physical pixels. Oversized dimensions are reduced while
-   * retaining aspect ratio, both for predictable cost and GPU-limit safety.
-   */
+  /** Resize using physical pixels while retaining a predictable live memory cap. */
   public resize(width: number, height: number): readonly [number, number] {
-    const device = this.requireDevice();
-    const adapter = this.requireAdapter();
     const [fittedWidth, fittedHeight] = fitRenderSize(width, height);
-    const maximumDimension = device.limits.maxTextureDimension2D;
-
-    if (fittedWidth > maximumDimension || fittedHeight > maximumDimension) {
-      throw new RendererAllocationError(
-        `Requested ${fittedWidth}×${fittedHeight}, but this GPU supports at most ${maximumDimension} pixels per texture dimension.`,
-      );
-    }
-
-    const historyBytes = fittedWidth * fittedHeight * HISTORY_BYTES_PER_PIXEL;
-    const maximumStorageBytes = Math.min(
-      Number(adapter.limits.maxStorageBufferBindingSize),
-      Number(device.limits.maxBufferSize),
-    );
-    if (historyBytes > maximumStorageBytes) {
-      throw new RendererAllocationError(
-        `The ${Math.ceil(historyBytes / 1_048_576)} MiB accumulation buffer exceeds this GPU's storage-buffer limit.`,
-      );
-    }
-
-    if (this.resources && fittedWidth === this.width && fittedHeight === this.height) {
-      return [this.width, this.height];
-    }
-
-    this.width = fittedWidth;
-    this.height = fittedHeight;
-    this.canvas.width = fittedWidth;
-    this.canvas.height = fittedHeight;
-    this.replaceResources(this.createResources(fittedWidth, fittedHeight));
-    this.invalidate();
-    return [this.width, this.height];
+    return this.resizeResources(fittedWidth, fittedHeight, true);
   }
 
-  public resizeToDisplaySize(renderScale = 1, pixelRatio = globalThis.devicePixelRatio ?? 1): readonly [number, number] {
+  public resizeToDisplaySize(
+    renderScale = 1,
+    pixelRatio = globalThis.devicePixelRatio ?? 1,
+  ): readonly [number, number] {
     const scale = Math.max(0.1, Math.min(1, Number.isFinite(renderScale) ? renderScale : 1));
     const ratio = Math.max(0.5, Math.min(4, Number.isFinite(pixelRatio) ? pixelRatio : 1));
     const cssWidth = this.canvas.clientWidth || this.canvas.width || 1;
@@ -184,27 +207,29 @@ export class WebGPURenderer {
     return this.resize(cssWidth * ratio * scale, cssHeight * ratio * scale);
   }
 
-  /** Clear progressive history before the next submission. */
+  /** Discard camera-visible geometry and all stochastic history. */
   public invalidate(): void {
     this.generation += 1;
-    this.phase = 0;
-    this.samples = 0;
-    this.needsClear = true;
+    this.geometryReady = false;
+    this.lastGeometrySignature = '';
+    this.invalidateRadianceInternal(false);
+  }
+
+  /** Preserve the primary G-buffer while restarting lighting convergence. */
+  public invalidateRadiance(): void {
+    this.generation += 1;
+    this.invalidateRadianceInternal(true);
   }
 
   public async render(request: RenderRequest): Promise<RenderFrameResult> {
     this.requireReady();
     if (this.activeWork) {
-      const active = this.activeWork;
-      await active;
+      await this.activeWork;
       return this.makeResult(false, request.mode, 'busy');
     }
 
     const work = this.performRender(request);
-    const marker = work.then(
-      () => undefined,
-      () => undefined,
-    );
+    const marker = work.then(() => undefined, () => undefined);
     this.activeWork = marker;
     try {
       return await work;
@@ -215,26 +240,84 @@ export class WebGPURenderer {
     }
   }
 
-  /** Alias used by animation-loop schedulers. */
   public renderFrame(request: RenderRequest): Promise<RenderFrameResult> {
     return this.render(request);
   }
 
-  /**
-   * Tone-map the current HDR display texture and return a lossless PNG. The
-   * readback is serialized with rendering, preserving the one-submission rule.
-   */
   public async capturePng(options: CaptureOptions = {}): Promise<Blob> {
     this.requireReady();
     while (this.activeWork) {
       await this.activeWork;
     }
-
     const work = this.performCapture(options);
-    const marker = work.then(
-      () => undefined,
-      () => undefined,
-    );
+    const marker = work.then(() => undefined, () => undefined);
+    this.activeWork = marker;
+    try {
+      return await work;
+    } finally {
+      if (this.activeWork === marker) {
+        this.activeWork = null;
+      }
+    }
+  }
+
+  /** Read the current center-pixel primary hit without retracing the scene. */
+  public async pickSurface(): Promise<SurfacePick | null> {
+    this.requireReady();
+    while (this.activeWork) {
+      await this.activeWork;
+    }
+    if (!this.geometryReady || !this.lastRequest) {
+      return null;
+    }
+    const device = this.requireDevice();
+    const resources = this.requireResources();
+    const x = Math.floor(this.width / 2);
+    const y = Math.floor(this.height / 2);
+    const offset = (y * this.width + x) * RECORD_BYTES_PER_PIXEL;
+    const readback = device.createBuffer({
+      label: 'Center surface pick readback',
+      size: RECORD_BYTES_PER_PIXEL,
+      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+    });
+    try {
+      const encoder = device.createCommandEncoder({ label: 'Read center surface pick' });
+      encoder.copyBufferToBuffer(resources.geometry, offset, readback, 0, RECORD_BYTES_PER_PIXEL);
+      device.queue.submit([encoder.finish()]);
+      await readback.mapAsync(GPUMapMode.READ);
+      const bytes = readback.getMappedRange();
+      const record = new Float32Array(bytes.slice(0));
+      const packed = new Uint32Array(record.buffer)[3] ?? 0;
+      if ((record[0] ?? -1) < 0) {
+        return null;
+      }
+      const normal = decodeOctahedral(packed);
+      return {
+        distance: (record[0] ?? 0) * getCameraPose(this.lastRequest.camera).distance,
+        normal,
+      };
+    } finally {
+      if (readback.mapState === 'mapped') {
+        readback.unmap();
+      }
+      readback.destroy();
+    }
+  }
+
+  /**
+   * Render one high-quality animation frame tile by tile. This bounds GPU
+   * storage while retaining full-frame camera rays at 4K.
+   */
+  public async renderTiledFrame(
+    request: RenderRequest,
+    options: TiledFrameOptions,
+  ): Promise<ImageData> {
+    this.requireReady();
+    while (this.activeWork) {
+      await this.activeWork;
+    }
+    const work = this.performTiledFrame(request, options);
+    const marker = work.then(() => undefined, () => undefined);
     this.activeWork = marker;
     try {
       return await work;
@@ -260,13 +343,67 @@ export class WebGPURenderer {
     this.context = null;
   }
 
+  private invalidateRadianceInternal(preserveGeometry: boolean): void {
+    this.phase = 0;
+    this.samples = 0;
+    this.needsHistoryClear = true;
+    this.radianceDirty = preserveGeometry && this.geometryReady;
+    this.lastRadianceSignature = '';
+  }
+
+  private resizeResources(
+    requestedWidth: number,
+    requestedHeight: number,
+    updateCanvas: boolean,
+  ): readonly [number, number] {
+    const device = this.requireDevice();
+    const adapter = this.requireAdapter();
+    const width = Math.max(1, Math.floor(requestedWidth));
+    const height = Math.max(1, Math.floor(requestedHeight));
+    const maximumDimension = device.limits.maxTextureDimension2D;
+    if (width > maximumDimension || height > maximumDimension) {
+      throw new RendererAllocationError(
+        `Requested ${width}×${height}, but this GPU supports at most ${maximumDimension} pixels per texture dimension.`,
+      );
+    }
+    const recordBytes = width * height * RECORD_BYTES_PER_PIXEL;
+    const maximumStorageBytes = Math.min(
+      Number(adapter.limits.maxStorageBufferBindingSize),
+      Number(device.limits.maxBufferSize),
+    );
+    if (recordBytes > maximumStorageBytes) {
+      throw new RendererAllocationError(
+        `A ${Math.ceil(recordBytes / 1_048_576)} MiB render buffer exceeds this GPU's storage-buffer limit.`,
+      );
+    }
+    if (this.resources && width === this.width && height === this.height) {
+      if (updateCanvas && (this.canvas.width !== width || this.canvas.height !== height)) {
+        this.canvas.width = width;
+        this.canvas.height = height;
+      }
+      return [this.width, this.height];
+    }
+
+    this.width = width;
+    this.height = height;
+    if (updateCanvas) {
+      this.canvas.width = width;
+      this.canvas.height = height;
+    }
+    this.replaceResources(this.createResources(width, height));
+    this.invalidate();
+    this.needsDisplayClear = true;
+    return [width, height];
+  }
+
   private async setupDevice(recovered: boolean): Promise<void> {
     const gpu = navigator.gpu;
-    const adapter = await gpu.requestAdapter({ powerPreference: this.options.powerPreference ?? 'high-performance' });
+    const adapter = await gpu.requestAdapter({
+      powerPreference: this.options.powerPreference ?? 'high-performance',
+    });
     if (!adapter) {
       throw new RendererUnavailableError('No compatible WebGPU adapter was found.');
     }
-
     const device = await adapter.requestDevice({
       label: 'Mandelbulb path tracing device',
       requiredLimits: {},
@@ -277,11 +414,8 @@ export class WebGPURenderer {
     this.adapter = adapter;
     this.device = device;
     this.pipelines = pipelines;
-    this.context?.configure({
-      device,
-      format,
-      alphaMode: 'opaque',
-    });
+    this.context?.configure({ device, format, alphaMode: 'opaque' });
+    this.deepPrecisionAvailable = await runPrecisionSelfTest(device, pipelines.precisionTest);
     device.lost.then((info) => this.handleDeviceLoss(device, info)).catch(() => undefined);
 
     if (recovered) {
@@ -290,23 +424,28 @@ export class WebGPURenderer {
     }
   }
 
-  private async handleDeviceLoss(lostDevice: GPUDevice, info: GPUDeviceLostInfo): Promise<void> {
+  private async handleDeviceLoss(
+    lostDevice: GPUDevice,
+    info: GPUDeviceLostInfo,
+  ): Promise<void> {
     if (this.disposed || this.device !== lostDevice) {
       return;
     }
-
     this.initialized = false;
-    this.options.onStatus?.({ type: 'device-lost', message: info.message || 'The GPU device was lost.' });
+    this.options.onStatus?.({
+      type: 'device-lost',
+      message: info.message || 'The GPU device was lost.',
+    });
     this.destroyResources();
     this.device = null;
     this.pipelines = null;
-
     if (this.recoveryAttempts >= 1) {
-      const error = new RendererUnavailableError('The WebGPU device was lost again after automatic recovery.');
+      const error = new RendererUnavailableError(
+        'The WebGPU device was lost again after automatic recovery.',
+      );
       this.options.onStatus?.({ type: 'error', error });
       return;
     }
-
     this.recoveryAttempts += 1;
     this.recovering = true;
     this.options.onStatus?.({ type: 'recovering' });
@@ -315,8 +454,7 @@ export class WebGPURenderer {
       this.initialized = true;
       this.options.onStatus?.({ type: 'recovered' });
     } catch (error) {
-      const normalized = asError(error);
-      this.options.onStatus?.({ type: 'error', error: normalized });
+      this.options.onStatus?.({ type: 'error', error: asError(error) });
     } finally {
       this.recovering = false;
     }
@@ -325,13 +463,19 @@ export class WebGPURenderer {
   private createResources(width: number, height: number): ResourceSet {
     const device = this.requireDevice();
     const pipelines = this.requirePipelines();
+    const byteSize = width * height * RECORD_BYTES_PER_PIXEL;
     const history = device.createBuffer({
-      label: 'RGBA32F progressive mean and sample history',
-      size: width * height * HISTORY_BYTES_PER_PIXEL,
+      label: 'RGBA32F indirect running mean',
+      size: byteSize,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
     });
+    const geometry = device.createBuffer({
+      label: 'Packed visible-surface G-buffer',
+      size: byteSize,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+    });
     const display = device.createTexture({
-      label: 'RGBA16F path tracing display',
+      label: 'RGBA16F sharp display',
       size: [width, height],
       format: 'rgba16float',
       usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
@@ -347,37 +491,58 @@ export class WebGPURenderer {
       size: PRESENT_UNIFORM_SIZE,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
-    const progressiveEntries: readonly GPUBindGroupEntry[] = [
+    const fullEntries: readonly GPUBindGroupEntry[] = [
       { binding: 0, resource: { buffer: traceUniform } },
       { binding: 1, resource: { buffer: history } },
-      { binding: 2, resource: displayView },
+      { binding: 2, resource: { buffer: geometry } },
+      { binding: 3, resource: displayView },
     ];
-    // Auto-layout omits history for entry points that never access it.
-    const displayOnlyEntries: readonly GPUBindGroupEntry[] = [
+    const geometryEntries: readonly GPUBindGroupEntry[] = [
       { binding: 0, resource: { buffer: traceUniform } },
-      { binding: 2, resource: displayView },
+      { binding: 2, resource: { buffer: geometry } },
+      { binding: 3, resource: displayView },
+    ];
+    const displayEntries: readonly GPUBindGroupEntry[] = [
+      { binding: 0, resource: { buffer: traceUniform } },
+      { binding: 3, resource: displayView },
     ];
 
     return {
       history,
+      geometry,
       display,
       displayView,
       traceUniform,
       presentUniform,
       progressiveBindGroup: device.createBindGroup({
-        label: 'Progressive trace bindings',
+        label: 'Progressive cached-path bindings',
         layout: pipelines.progressive.getBindGroupLayout(0),
-        entries: progressiveEntries,
+        entries: fullEntries,
+      }),
+      offlineBindGroup: device.createBindGroup({
+        label: 'Offline cached-path bindings',
+        layout: pipelines.offline.getBindGroupLayout(0),
+        entries: fullEntries,
       }),
       flightBindGroup: device.createBindGroup({
-        label: 'Flight trace bindings',
+        label: 'Flight preview bindings',
         layout: pipelines.flight.getBindGroupLayout(0),
-        entries: displayOnlyEntries,
+        entries: displayEntries,
+      }),
+      geometryBindGroup: device.createBindGroup({
+        label: 'Primary G-buffer bindings',
+        layout: pipelines.geometry.getBindGroupLayout(0),
+        entries: geometryEntries,
+      }),
+      shadeCachedBindGroup: device.createBindGroup({
+        label: 'Cached surface shading bindings',
+        layout: pipelines.shadeCached.getBindGroupLayout(0),
+        entries: geometryEntries,
       }),
       clearBindGroup: device.createBindGroup({
         label: 'Display clear bindings',
         layout: pipelines.clear.getBindGroupLayout(0),
-        entries: displayOnlyEntries,
+        entries: displayEntries,
       }),
       presentBindGroup: device.createBindGroup({
         label: 'Presentation bindings',
@@ -395,121 +560,294 @@ export class WebGPURenderer {
     const context = this.requireContext();
     const pipelines = this.requirePipelines();
     const resources = this.requireResources();
-    const queue = device.queue;
-    const normalized = normalizeTraceSettings(request);
-    const signature = createTraceSignature(request);
+    const geometrySignature = createGeometrySignature(request);
+    const radianceSignature = createRadianceSignature(request);
 
-    if (request.mode === 'converging' && (this.lastMode !== 'converging' || signature !== this.lastTraceSignature)) {
+    if (request.mode === 'flight') {
+      if (this.lastMode !== 'flight') {
+        this.geometryReady = false;
+      }
+    } else if (
+      geometrySignature !== this.lastGeometrySignature ||
+      this.lastMode === 'flight'
+    ) {
       this.invalidate();
+    } else if (radianceSignature !== this.lastRadianceSignature) {
+      this.invalidateRadiance();
     }
+
     this.lastMode = request.mode;
-    this.lastTraceSignature = signature;
-
-    const exposureChanged = normalized.exposure !== this.lastExposure;
-    if (request.mode === 'converging' && this.samples >= normalized.maxSamples && !exposureChanged) {
-      return this.makeResult(false, request.mode, 'sample-limit');
-    }
-
-    const submissionGeneration = this.generation;
-    const traceUniformData = createTraceUniformData(request, {
+    this.lastGeometrySignature = geometrySignature;
+    this.lastRadianceSignature = radianceSignature;
+    this.lastRequest = request;
+    const contextData: TraceUniformContext = {
       width: this.width,
       height: this.height,
       sampleIndex: this.samples,
       phase: this.phase,
-    });
-    queue.writeBuffer(resources.traceUniform, 0, traceUniformData);
-    queue.writeBuffer(resources.presentUniform, 0, createPresentUniformData(normalized.exposure));
+      deepAvailable: this.deepPrecisionAvailable,
+    };
+    const resolved = resolveTraceConfiguration(request, contextData);
+    this.lastPrecision = resolved.precision;
+    const traceUniformData = createTraceUniformData(request, contextData);
+    device.queue.writeBuffer(resources.traceUniform, 0, traceUniformData);
+    device.queue.writeBuffer(
+      resources.presentUniform,
+      0,
+      createPresentUniformData(resolved.normalized.exposure),
+    );
 
+    const submissionGeneration = this.generation;
     const encoder = device.createCommandEncoder({ label: 'Mandelbulb frame' });
-    if (this.needsClear) {
+    if (this.needsHistoryClear) {
       encoder.clearBuffer(resources.history);
-      const clearPass = encoder.beginComputePass({ label: 'Clear HDR display' });
-      clearPass.setPipeline(pipelines.clear);
-      clearPass.setBindGroup(0, resources.clearBindGroup);
-      clearPass.dispatchWorkgroups(divideRoundUp(this.width, WORKGROUP_SIZE), divideRoundUp(this.height, WORKGROUP_SIZE));
-      clearPass.end();
-      this.needsClear = false;
+      this.needsHistoryClear = false;
+    }
+    if (this.needsDisplayClear) {
+      const clear = encoder.beginComputePass({ label: 'Clear HDR display' });
+      clear.setPipeline(pipelines.clear);
+      clear.setBindGroup(0, resources.clearBindGroup);
+      clear.dispatchWorkgroups(
+        divideRoundUp(this.width, WORKGROUP_SIZE),
+        divideRoundUp(this.height, WORKGROUP_SIZE),
+      );
+      clear.end();
+      this.needsDisplayClear = false;
     }
 
-    const atSampleLimit = request.mode === 'converging' && this.samples >= normalized.maxSamples;
-    if (!atSampleLimit) {
-      const tracePass = encoder.beginComputePass({
-        label: request.mode === 'flight' ? 'Flight-mode direct trace' : `Progressive trace phase ${this.phase + 1}/4`,
+    let completedGeometry = false;
+    let completedRadianceRefresh = false;
+    let completedProgressivePhase = false;
+    if (request.mode === 'flight') {
+      const pass = encoder.beginComputePass({ label: 'Sharp flight preview' });
+      pass.setPipeline(pipelines.flight);
+      pass.setBindGroup(0, resources.flightBindGroup);
+      pass.dispatchWorkgroups(
+        divideRoundUp(this.width, WORKGROUP_SIZE),
+        divideRoundUp(this.height, WORKGROUP_SIZE),
+      );
+      pass.end();
+    } else if (!this.geometryReady) {
+      const pass = encoder.beginComputePass({ label: 'Full-detail visible geometry' });
+      pass.setPipeline(pipelines.geometry);
+      pass.setBindGroup(0, resources.geometryBindGroup);
+      pass.dispatchWorkgroups(
+        divideRoundUp(this.width, WORKGROUP_SIZE),
+        divideRoundUp(this.height, WORKGROUP_SIZE),
+      );
+      pass.end();
+      completedGeometry = true;
+    } else if (this.radianceDirty) {
+      const pass = encoder.beginComputePass({ label: 'Reshade cached visible geometry' });
+      pass.setPipeline(pipelines.shadeCached);
+      pass.setBindGroup(0, resources.shadeCachedBindGroup);
+      pass.dispatchWorkgroups(
+        divideRoundUp(this.width, WORKGROUP_SIZE),
+        divideRoundUp(this.height, WORKGROUP_SIZE),
+      );
+      pass.end();
+      completedRadianceRefresh = true;
+    } else {
+      const pass = encoder.beginComputePass({
+        label: `Indirect refinement phase ${this.phase + 1}/4`,
       });
-      if (request.mode === 'flight') {
-        tracePass.setPipeline(pipelines.flight);
-        tracePass.setBindGroup(0, resources.flightBindGroup);
-        tracePass.dispatchWorkgroups(divideRoundUp(this.width, WORKGROUP_SIZE), divideRoundUp(this.height, WORKGROUP_SIZE));
-      } else {
-        tracePass.setPipeline(pipelines.progressive);
-        tracePass.setBindGroup(0, resources.progressiveBindGroup);
-        tracePass.dispatchWorkgroups(
-          divideRoundUp(this.width, WORKGROUP_SIZE * PHASE_GRID_SIZE),
-          divideRoundUp(this.height, WORKGROUP_SIZE * PHASE_GRID_SIZE),
-        );
-      }
-      tracePass.end();
+      pass.setPipeline(pipelines.progressive);
+      pass.setBindGroup(0, resources.progressiveBindGroup);
+      pass.dispatchWorkgroups(
+        divideRoundUp(this.width, WORKGROUP_SIZE * PHASE_GRID_SIZE),
+        divideRoundUp(this.height, WORKGROUP_SIZE * PHASE_GRID_SIZE),
+      );
+      pass.end();
+      completedProgressivePhase = true;
     }
 
     const canvasView = context.getCurrentTexture().createView();
-    const presentPass = encoder.beginRenderPass({
+    const present = encoder.beginRenderPass({
       label: 'ACES presentation',
-      colorAttachments: [
-        {
-          view: canvasView,
-          clearValue: { r: 0.008, g: 0.012, b: 0.02, a: 1 },
-          loadOp: 'clear',
-          storeOp: 'store',
-        },
-      ],
+      colorAttachments: [{
+        view: canvasView,
+        clearValue: { r: 0.008, g: 0.012, b: 0.02, a: 1 },
+        loadOp: 'clear',
+        storeOp: 'store',
+      }],
     });
-    presentPass.setPipeline(pipelines.present);
-    presentPass.setBindGroup(0, resources.presentBindGroup);
-    presentPass.draw(3);
-    presentPass.end();
+    present.setPipeline(pipelines.present);
+    present.setBindGroup(0, resources.presentBindGroup);
+    present.draw(3);
+    present.end();
 
     const startedAt = now();
-    queue.submit([encoder.finish()]);
-    await queue.onSubmittedWorkDone();
+    device.queue.submit([encoder.finish()]);
+    await device.queue.onSubmittedWorkDone();
     this.latencyMs = now() - startedAt;
-    this.lastExposure = normalized.exposure;
+    this.lastExposure = resolved.normalized.exposure;
 
-    if (submissionGeneration === this.generation && request.mode === 'converging' && !atSampleLimit) {
-      this.phase = (this.phase + 1) % 4;
-      if (this.phase === 0) {
-        this.samples += 1;
+    if (submissionGeneration === this.generation) {
+      if (completedGeometry) {
+        this.geometryReady = true;
+        this.radianceDirty = false;
+      }
+      if (completedRadianceRefresh) {
+        this.radianceDirty = false;
+      }
+      if (completedProgressivePhase) {
+        this.phase = (this.phase + 1) % 4;
+        if (this.phase === 0) {
+          this.samples += 1;
+        }
       }
     }
+    return this.makeResult(true, request.mode);
+  }
 
-    return this.makeResult(true, request.mode, atSampleLimit ? 'sample-limit' : undefined);
+  private async performTiledFrame(
+    request: RenderRequest,
+    options: TiledFrameOptions,
+  ): Promise<ImageData> {
+    const device = this.requireDevice();
+    const pipelines = this.requirePipelines();
+    const width = Math.max(1, Math.floor(options.width));
+    const height = Math.max(1, Math.floor(options.height));
+    const samplesPerPixel = Math.max(1, Math.floor(options.samplesPerPixel));
+    const tileSize = Math.max(64, Math.floor(options.tileSize ?? DEFAULT_TILE_SIZE));
+    const columns = Math.ceil(width / tileSize);
+    const rows = Math.ceil(height / tileSize);
+    const tileCount = columns * rows;
+    const output = new Uint8ClampedArray(width * height * 4);
+    const qualityRequest: RenderRequest = {
+      ...request,
+      mode: 'converging',
+      settings: {
+        ...request.settings,
+        maxIterations: options.maxIterations,
+        maxSteps: options.maxSteps,
+        maxBounces: options.maxBounces,
+      },
+    };
+
+    let tileIndex = 0;
+    for (let tileY = 0; tileY < height; tileY += tileSize) {
+      for (let tileX = 0; tileX < width; tileX += tileSize) {
+        options.signal?.throwIfAborted();
+        const localWidth = Math.min(tileSize, width - tileX);
+        const localHeight = Math.min(tileSize, height - tileY);
+        this.resizeResources(localWidth, localHeight, false);
+        const resources = this.requireResources();
+        device.queue.writeBuffer(
+          resources.traceUniform,
+          0,
+          createTraceUniformData(qualityRequest, {
+            width: localWidth,
+            height: localHeight,
+            fullWidth: width,
+            fullHeight: height,
+            tileX,
+            tileY,
+            sampleIndex: 0,
+            phase: 0,
+            deepAvailable: this.deepPrecisionAvailable,
+          }),
+        );
+        device.queue.writeBuffer(
+          resources.presentUniform,
+          0,
+          createPresentUniformData(qualityRequest.settings.exposure),
+        );
+        const geometryEncoder = device.createCommandEncoder({ label: `Offline tile ${tileIndex + 1} geometry` });
+        geometryEncoder.clearBuffer(resources.history);
+        const geometryPass = geometryEncoder.beginComputePass({ label: 'Offline primary G-buffer' });
+        geometryPass.setPipeline(pipelines.geometry);
+        geometryPass.setBindGroup(0, resources.geometryBindGroup);
+        geometryPass.dispatchWorkgroups(
+          divideRoundUp(localWidth, WORKGROUP_SIZE),
+          divideRoundUp(localHeight, WORKGROUP_SIZE),
+        );
+        geometryPass.end();
+        device.queue.submit([geometryEncoder.finish()]);
+
+        for (let sample = 0; sample < samplesPerPixel; sample += OFFLINE_SAMPLE_BATCH) {
+          options.signal?.throwIfAborted();
+          const batch = Math.min(OFFLINE_SAMPLE_BATCH, samplesPerPixel - sample);
+          device.queue.writeBuffer(
+            resources.traceUniform,
+            0,
+            createTraceUniformData(qualityRequest, {
+              width: localWidth,
+              height: localHeight,
+              fullWidth: width,
+              fullHeight: height,
+              tileX,
+              tileY,
+              sampleIndex: sample,
+              phase: 0,
+              offlineBatch: batch,
+              deepAvailable: this.deepPrecisionAvailable,
+            }),
+          );
+          const encoder = device.createCommandEncoder({ label: 'Offline indirect sample batch' });
+          const pass = encoder.beginComputePass();
+          pass.setPipeline(pipelines.offline);
+          pass.setBindGroup(0, resources.offlineBindGroup);
+          pass.dispatchWorkgroups(
+            divideRoundUp(localWidth, WORKGROUP_SIZE),
+            divideRoundUp(localHeight, WORKGROUP_SIZE),
+          );
+          pass.end();
+          device.queue.submit([encoder.finish()]);
+          if ((sample / OFFLINE_SAMPLE_BATCH) % 8 === 7 || sample + batch >= samplesPerPixel) {
+            await device.queue.onSubmittedWorkDone();
+            options.onProgress?.({
+              tileIndex,
+              tileCount,
+              completedSamples: sample + batch,
+              totalSamples: samplesPerPixel,
+            });
+          }
+        }
+
+        const tilePixels = await this.capturePixels(qualityRequest.settings.exposure);
+        for (let row = 0; row < localHeight; row += 1) {
+          const sourceStart = row * localWidth * 4;
+          const targetStart = ((tileY + row) * width + tileX) * 4;
+          output.set(tilePixels.subarray(sourceStart, sourceStart + localWidth * 4), targetStart);
+        }
+        tileIndex += 1;
+      }
+    }
+    this.invalidate();
+    return new ImageData(output, width, height);
   }
 
   private async performCapture(options: CaptureOptions): Promise<Blob> {
+    const pixels = await this.capturePixels(options.exposure ?? this.lastExposure);
+    return encodePng(pixels, this.width, this.height);
+  }
+
+  private async capturePixels(exposure: number): Promise<Uint8ClampedArray> {
     const device = this.requireDevice();
     const pipelines = this.requirePipelines();
     const resources = this.requireResources();
     const bytesPerRow = alignTo(this.width * 4, 256);
     const captureTexture = device.createTexture({
-      label: 'Tone-mapped PNG staging texture',
+      label: 'Tone-mapped staging texture',
       size: [this.width, this.height],
       format: 'rgba8unorm',
       usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC,
     });
     const readback = device.createBuffer({
-      label: 'PNG readback buffer',
+      label: 'Tone-mapped readback',
       size: bytesPerRow * this.height,
       usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
     });
     const captureUniform = device.createBuffer({
-      label: 'PNG exposure uniform',
+      label: 'Capture exposure uniform',
       size: PRESENT_UNIFORM_SIZE,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
-
     try {
-      device.queue.writeBuffer(captureUniform, 0, createPresentUniformData(options.exposure ?? this.lastExposure));
+      device.queue.writeBuffer(captureUniform, 0, createPresentUniformData(exposure));
       const bindGroup = device.createBindGroup({
-        label: 'PNG capture bindings',
+        label: 'Capture bindings',
         layout: pipelines.capture.getBindGroupLayout(0),
         entries: [
           { binding: 0, resource: resources.displayView },
@@ -517,11 +855,14 @@ export class WebGPURenderer {
           { binding: 2, resource: { buffer: captureUniform } },
         ],
       });
-      const encoder = device.createCommandEncoder({ label: 'PNG capture' });
-      const pass = encoder.beginComputePass({ label: 'Tone-map PNG' });
+      const encoder = device.createCommandEncoder({ label: 'Tone-map readback' });
+      const pass = encoder.beginComputePass();
       pass.setPipeline(pipelines.capture);
       pass.setBindGroup(0, bindGroup);
-      pass.dispatchWorkgroups(divideRoundUp(this.width, WORKGROUP_SIZE), divideRoundUp(this.height, WORKGROUP_SIZE));
+      pass.dispatchWorkgroups(
+        divideRoundUp(this.width, WORKGROUP_SIZE),
+        divideRoundUp(this.height, WORKGROUP_SIZE),
+      );
       pass.end();
       encoder.copyTextureToBuffer(
         { texture: captureTexture },
@@ -531,7 +872,6 @@ export class WebGPURenderer {
       device.queue.submit([encoder.finish()]);
       await device.queue.onSubmittedWorkDone();
       await readback.mapAsync(GPUMapMode.READ);
-
       const mapped = new Uint8Array(readback.getMappedRange());
       const pixels = new Uint8ClampedArray(this.width * this.height * 4);
       const packedRowBytes = this.width * 4;
@@ -539,8 +879,7 @@ export class WebGPURenderer {
         const sourceOffset = row * bytesPerRow;
         pixels.set(mapped.subarray(sourceOffset, sourceOffset + packedRowBytes), row * packedRowBytes);
       }
-      readback.unmap();
-      return encodePng(pixels, this.width, this.height);
+      return pixels;
     } finally {
       if (readback.mapState === 'mapped') {
         readback.unmap();
@@ -558,6 +897,7 @@ export class WebGPURenderer {
 
   private destroyResources(): void {
     this.resources?.history.destroy();
+    this.resources?.geometry.destroy();
     this.resources?.display.destroy();
     this.resources?.traceUniform.destroy();
     this.resources?.presentUniform.destroy();
@@ -569,6 +909,11 @@ export class WebGPURenderer {
     mode: RendererMode,
     reason?: RenderFrameResult['reason'],
   ): RenderFrameResult {
+    const normalized = this.lastRequest ? normalizeTraceSettings(this.lastRequest) : null;
+    const effectiveEpsilon = Math.max(
+      this.lastPrecision.precisionFloorWorld,
+      Math.min(normalized?.hitEpsilon ?? 0.0005, this.lastPrecision.pixelWorldSize * 0.25),
+    );
     return {
       submitted,
       mode,
@@ -577,6 +922,11 @@ export class WebGPURenderer {
       width: this.width,
       height: this.height,
       gpuLatencyMs: this.latencyMs,
+      geometryStatus: this.geometryStatus,
+      precisionTier: this.lastPrecision.tier,
+      effectiveEpsilon,
+      pixelWorldSize: this.lastPrecision.pixelWorldSize,
+      magnification: this.lastPrecision.magnification,
       ...(reason ? { reason } : {}),
     };
   }
@@ -586,7 +936,9 @@ export class WebGPURenderer {
       throw new RendererUnavailableError('The renderer has been disposed.');
     }
     if (!this.initialized || this.recovering) {
-      throw new RendererUnavailableError(this.recovering ? 'The GPU device is recovering.' : 'The renderer is not initialized.');
+      throw new RendererUnavailableError(
+        this.recovering ? 'The GPU device is recovering.' : 'The renderer is not initialized.',
+      );
     }
   }
 
@@ -626,58 +978,76 @@ export class WebGPURenderer {
   }
 }
 
-async function createPipelines(device: GPUDevice, canvasFormat: GPUTextureFormat): Promise<PipelineSet> {
+async function createPipelines(
+  device: GPUDevice,
+  canvasFormat: GPUTextureFormat,
+): Promise<PipelineSet> {
   const traceModule = await createShaderModule(device, 'Mandelbulb trace shader', TRACE_SHADER);
   const presentModule = await createShaderModule(device, 'ACES presentation shader', PRESENT_SHADER);
   const captureModule = await createShaderModule(device, 'PNG capture shader', CAPTURE_SHADER);
-
   device.pushErrorScope('validation');
   try {
-    const [progressive, flight, clear, present, capture] = await Promise.all([
-      device.createComputePipelineAsync({
-        label: 'Progressive path trace pipeline',
-        layout: 'auto',
-        compute: { module: traceModule, entryPoint: 'trace_progressive' },
-      }),
-      device.createComputePipelineAsync({
-        label: 'Flight trace pipeline',
-        layout: 'auto',
-        compute: { module: traceModule, entryPoint: 'trace_flight' },
-      }),
-      device.createComputePipelineAsync({
-        label: 'HDR display clear pipeline',
-        layout: 'auto',
-        compute: { module: traceModule, entryPoint: 'clear_display' },
-      }),
-      device.createRenderPipelineAsync({
-        label: 'ACES presentation pipeline',
-        layout: 'auto',
-        vertex: { module: presentModule, entryPoint: 'vertex_main' },
-        fragment: {
-          module: presentModule,
-          entryPoint: 'fragment_main',
-          targets: [{ format: canvasFormat }],
-        },
-        primitive: { topology: 'triangle-list' },
-      }),
-      device.createComputePipelineAsync({
-        label: 'PNG capture pipeline',
-        layout: 'auto',
-        compute: { module: captureModule, entryPoint: 'capture_main' },
-      }),
-    ]);
+    const [progressive, offline, flight, geometry, shadeCached, clear, precisionTest, present, capture] =
+      await Promise.all([
+        computePipeline(device, traceModule, 'Progressive path trace pipeline', 'trace_progressive'),
+        computePipeline(device, traceModule, 'Offline path trace pipeline', 'trace_offline'),
+        computePipeline(device, traceModule, 'Flight preview pipeline', 'trace_flight'),
+        computePipeline(device, traceModule, 'Visible geometry pipeline', 'trace_geometry'),
+        computePipeline(device, traceModule, 'Cached surface shading pipeline', 'shade_cached_geometry'),
+        computePipeline(device, traceModule, 'Display clear pipeline', 'clear_display'),
+        computePipeline(device, traceModule, 'Deep precision self-test pipeline', 'precision_self_test'),
+        device.createRenderPipelineAsync({
+          label: 'ACES presentation pipeline',
+          layout: 'auto',
+          vertex: { module: presentModule, entryPoint: 'vertex_main' },
+          fragment: {
+            module: presentModule,
+            entryPoint: 'fragment_main',
+            targets: [{ format: canvasFormat }],
+          },
+          primitive: { topology: 'triangle-list' },
+        }),
+        computePipeline(device, captureModule, 'PNG capture pipeline', 'capture_main'),
+      ]);
     const validationError = await device.popErrorScope();
     if (validationError) {
       throw new Error(`WebGPU pipeline validation failed: ${validationError.message}`);
     }
-    return { progressive, flight, clear, present, capture };
+    return {
+      progressive,
+      offline,
+      flight,
+      geometry,
+      shadeCached,
+      clear,
+      precisionTest,
+      present,
+      capture,
+    };
   } catch (error) {
     await device.popErrorScope().catch(() => null);
     throw error;
   }
 }
 
-async function createShaderModule(device: GPUDevice, label: string, code: string): Promise<GPUShaderModule> {
+function computePipeline(
+  device: GPUDevice,
+  module: GPUShaderModule,
+  label: string,
+  entryPoint: string,
+): Promise<GPUComputePipeline> {
+  return device.createComputePipelineAsync({
+    label,
+    layout: 'auto',
+    compute: { module, entryPoint },
+  });
+}
+
+async function createShaderModule(
+  device: GPUDevice,
+  label: string,
+  code: string,
+): Promise<GPUShaderModule> {
   const module = device.createShaderModule({ label, code });
   const compilation = await module.getCompilationInfo();
   const errors = compilation.messages.filter((message) => message.type === 'error');
@@ -687,9 +1057,101 @@ async function createShaderModule(device: GPUDevice, label: string, code: string
   return module;
 }
 
-async function encodePng(pixels: Uint8ClampedArray, width: number, height: number): Promise<Blob> {
-  // TypeScript's modern typed-array definitions allow SharedArrayBuffer-backed
-  // views, while ImageData intentionally accepts only ArrayBuffer-backed data.
+async function runPrecisionSelfTest(
+  device: GPUDevice,
+  pipeline: GPUComputePipeline,
+): Promise<boolean> {
+  const output = device.createBuffer({
+    label: 'Deep precision self-test output',
+    size: 32,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
+  });
+  const readback = device.createBuffer({
+    label: 'Deep precision self-test readback',
+    size: 32,
+    usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+  });
+  try {
+    const bindGroup = device.createBindGroup({
+      layout: pipeline.getBindGroupLayout(0),
+      entries: [{ binding: 4, resource: { buffer: output } }],
+    });
+    const encoder = device.createCommandEncoder({ label: 'Deep precision self-test' });
+    const pass = encoder.beginComputePass();
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, bindGroup);
+    pass.dispatchWorkgroups(1);
+    pass.end();
+    encoder.copyBufferToBuffer(output, 0, readback, 0, 32);
+    device.queue.submit([encoder.finish()]);
+    await device.queue.onSubmittedWorkDone();
+    await readback.mapAsync(GPUMapMode.READ);
+    const values = new Float32Array(readback.getMappedRange().slice(0));
+    const reconstructed = [
+      (values[0] ?? 0) + (values[1] ?? 0),
+      (values[2] ?? 0) + (values[3] ?? 0),
+      (values[4] ?? 0) + (values[5] ?? 0),
+    ] as const;
+    const expected = precisionOracle();
+    const finite = reconstructed.every(Number.isFinite);
+    const error = Math.max(...reconstructed.map((value, index) => Math.abs(value - (expected[index] ?? 0))));
+    return finite && values[6] === 44 && values[7] === 1 && error < 2e-6;
+  } catch {
+    return false;
+  } finally {
+    if (readback.mapState === 'mapped') {
+      readback.unmap();
+    }
+    output.destroy();
+    readback.destroy();
+  }
+}
+
+function precisionOracle(): readonly [number, number, number] {
+  const point: [number, number, number] = [0.25 + 1e-8, -0.3 - 2e-8, 0.1 + 3e-8];
+  let orbit: [number, number, number] = [...point];
+  for (let iteration = 0; iteration < 3; iteration += 1) {
+    const powered = integerPowerMap(orbit, 8);
+    orbit = [powered[0] + point[0], powered[1] + point[1], powered[2] + point[2]];
+  }
+  return orbit;
+}
+
+function integerPowerMap(
+  value: readonly [number, number, number],
+  power: number,
+): [number, number, number] {
+  const rho = Math.hypot(value[0], value[1]);
+  const azimuth = rho > 1e-20 ? complexPower([value[0] / rho, value[1] / rho], power) : [1, 0] as const;
+  const elevation = complexPower([rho, value[2]], power);
+  return [elevation[0] * azimuth[0], elevation[0] * azimuth[1], elevation[1]];
+}
+
+function complexPower(
+  value: readonly [number, number],
+  power: number,
+): [number, number] {
+  let result: [number, number] = [1, 0];
+  let base: [number, number] = [value[0], value[1]];
+  let exponent = power;
+  while (exponent > 0) {
+    if ((exponent & 1) !== 0) {
+      result = [
+        result[0] * base[0] - result[1] * base[1],
+        result[0] * base[1] + result[1] * base[0],
+      ];
+    }
+    exponent >>= 1;
+    base = [base[0] * base[0] - base[1] * base[1], 2 * base[0] * base[1]];
+  }
+  return result;
+}
+
+async function encodePng(
+  pixels: Uint8ClampedArray,
+  width: number,
+  height: number,
+): Promise<Blob> {
   const imagePixels = new Uint8ClampedArray(new ArrayBuffer(pixels.byteLength));
   imagePixels.set(pixels);
   const image = new ImageData(imagePixels, width, height);
@@ -702,7 +1164,6 @@ async function encodePng(pixels: Uint8ClampedArray, width: number, height: numbe
     context.putImageData(image, 0, 0);
     return canvas.convertToBlob({ type: 'image/png' });
   }
-
   const canvas = document.createElement('canvas');
   canvas.width = width;
   canvas.height = height;
@@ -720,6 +1181,23 @@ async function encodePng(pixels: Uint8ClampedArray, width: number, height: numbe
       }
     }, 'image/png');
   });
+}
+
+function decodeOctahedral(packed: number): [number, number, number] {
+  const signed = (value: number): number => {
+    const integer = value > 0x7fff ? value - 0x1_0000 : value;
+    return Math.max(-1, integer / 0x7fff);
+  };
+  let x = signed(packed & 0xffff);
+  let y = signed((packed >>> 16) & 0xffff);
+  let z = 1 - Math.abs(x) - Math.abs(y);
+  if (z < 0) {
+    const oldX = x;
+    x = (1 - Math.abs(y)) * Math.sign(oldX || 1);
+    y = (1 - Math.abs(oldX)) * Math.sign(y || 1);
+  }
+  const length = Math.hypot(x, y, z) || 1;
+  return [x / length, y / length, z / length];
 }
 
 function alignTo(value: number, alignment: number): number {

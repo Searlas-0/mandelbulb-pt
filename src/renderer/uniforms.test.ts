@@ -1,14 +1,19 @@
 import { describe, expect, it } from 'vitest';
+import { createOrbitCamera } from '../camera/math';
 import { PRESETS } from '../state/presets';
 import type { RenderRequest } from './types';
 import {
+  createGeometrySignature,
   createPresentUniformData,
+  createRadianceSignature,
   createTraceSignature,
   createTraceUniformData,
   fitRenderSize,
+  MAX_RENDER_PIXELS,
   normalizeTraceSettings,
   parseHexColor,
   PRESENT_UNIFORM_SIZE,
+  resolveTraceConfiguration,
   TRACE_UNIFORM_SIZE,
 } from './uniforms';
 
@@ -21,81 +26,223 @@ function classicRequest(mode: RenderRequest['mode'] = 'converging'): RenderReque
   };
 }
 
-describe('renderer uniforms', () => {
-  it('allocates the full aligned presentation uniform structure', () => {
+function slot(data: Float32Array | Uint32Array, index: number): number[] {
+  return Array.from(data.slice(index * 4, index * 4 + 4));
+}
+
+describe('renderer uniform normalization and packing', () => {
+  it('allocates the aligned presentation uniform and clamps exposure', () => {
     const buffer = createPresentUniformData(1.5);
     expect(buffer.byteLength).toBe(PRESENT_UNIFORM_SIZE);
     expect(new Float32Array(buffer)[0]).toBe(1.5);
+    expect(new Float32Array(createPresentUniformData(Number.NaN))[0]).toBeCloseTo(0.05);
   });
 
-  it('packs the documented twelve-vec4 uniform layout', () => {
+  it('packs the canonical camera, split pivot, lighting, and tiled counters', () => {
+    const camera = createOrbitCamera({
+      pivot: [1.00000003125, -2.0000000625, 0.25],
+      yawDegrees: 0,
+      pitchDegrees: 0,
+      distance: 4,
+    });
     const request: RenderRequest = {
       ...classicRequest(),
-      camera: { position: [3, 0, 0], target: [0, 0, 0] },
+      camera,
       settings: {
         ...PRESETS.classic.settings,
-        sunAzimuth: 0,
-        sunElevation: 0,
+        viewLightIntensity: 2.5,
+        environmentIntensity: 0.4,
+        creviceStrength: 0.3,
       },
     };
     const buffer = createTraceUniformData(request, {
       width: 800,
       height: 600,
-      sampleIndex: 12,
+      fullWidth: 1_600,
+      fullHeight: 1_200,
+      tileX: 16,
+      tileY: 32,
+      sampleIndex: 0x1_0000_0000 + 12,
       phase: 3,
+      offlineBatch: 4,
+      deepAvailable: true,
     });
     const floats = new Float32Array(buffer);
     const uints = new Uint32Array(buffer);
 
     expect(buffer.byteLength).toBe(TRACE_UNIFORM_SIZE);
-    expect(Array.from(uints.slice(0, 4))).toEqual([800, 600, 12, 3]);
-    expect(Array.from(floats.slice(8, 11))).toEqual([-1, 0, 0]);
-    expect(Array.from(floats.slice(12, 15))).toEqual([0, 1, -0]);
-    expect(Array.from(floats.slice(16, 19))).toEqual([0, 0, 1]);
-    expect(Array.from(floats.slice(20, 23))).toEqual([1, 0, 0]);
+    expect(slot(uints, 0)).toEqual([800, 600, 12, 3]);
+    expect(slot(uints, 1)).toEqual([1_600, 1_200, 16, 32]);
+    expect(slot(floats, 2)[3]).toBe(4);
+    expect((slot(floats, 2)[0] ?? 0) + (slot(floats, 3)[0] ?? 0)).toBeCloseTo(
+      camera.pivot[0],
+      7,
+    );
+    expect((slot(floats, 2)[1] ?? 0) + (slot(floats, 3)[1] ?? 0)).toBeCloseTo(
+      camera.pivot[1],
+      7,
+    );
+    expect(slot(floats, 4).slice(0, 3)).toEqual([-1, 0, 0]);
+    expect(slot(floats, 5).slice(0, 3)).toEqual([0, 1, 0]);
+    expect(slot(floats, 6).slice(0, 3)).toEqual([0, 0, 1]);
+    expect(slot(floats, 7)).toEqual([
+      2.5,
+      0.4000000059604645,
+      0.30000001192092896,
+      4,
+    ]);
+    expect(slot(uints, 11)).toEqual([36, 384, 2, 0]);
+    expect(slot(uints, 12)).toEqual([7, 1, 4, 0]);
   });
 
-  it('forces safe, inexpensive optics and depth in flight mode', () => {
+  it('normalizes unsafe values independently of flight/converging mode', () => {
     const request = classicRequest('flight');
     const normalized = normalizeTraceSettings({
       ...request,
       settings: {
         ...request.settings,
-        hitEpsilon: 0.00001,
-        aperture: 0.2,
-        maxBounces: 3,
+        power: 7.6,
+        maxIterations: 999,
+        bailout: Number.NaN,
+        hitEpsilon: -1,
         marchSafety: 4,
+        maxSteps: 999,
+        maxBounces: 8,
+        viewLightIntensity: 20,
+        creviceStrength: 2,
+        environmentIntensity: -1,
+        palettePhase: 2,
+        fovDegrees: 10,
+        exposure: 100,
       },
     });
 
-    expect(normalized.hitEpsilon).toBe(0.0025);
-    expect(normalized.aperture).toBe(0);
-    expect(normalized.maxBounces).toBe(1);
-    expect(normalized.marchSafety).toBe(1);
+    expect(normalized).toMatchObject({
+      power: 8,
+      maxIterations: 256,
+      bailout: 2,
+      hitEpsilon: 1e-12,
+      marchSafety: 1,
+      maxSteps: 512,
+      maxBounces: 3,
+      viewLightIntensity: 10,
+      creviceStrength: 0.5,
+      environmentIntensity: 0,
+      palettePhase: 1,
+      fovDegrees: 15,
+      exposure: 16,
+    });
   });
 
-  it('does not invalidate radiance history for exposure or sample-cap changes', () => {
+  it('uses cheap flight limits and grows settled geometry quality near surfaces', () => {
+    const flight = resolveTraceConfiguration(classicRequest('flight'), {
+      width: 1_920,
+      height: 1_080,
+      sampleIndex: 0,
+      phase: 0,
+      deepAvailable: true,
+    });
+    const closeRequest: RenderRequest = {
+      ...classicRequest('converging'),
+      camera: createOrbitCamera({
+        pivot: [1, 0, 0],
+        yawDegrees: 0,
+        pitchDegrees: 0,
+        distance: 1e-8,
+      }),
+    };
+    const settled = resolveTraceConfiguration(closeRequest, {
+      width: 2_560,
+      height: 1_440,
+      sampleIndex: 0,
+      phase: 0,
+      deepAvailable: true,
+    });
+    const uniforms = new Uint32Array(
+      createTraceUniformData(closeRequest, {
+        width: 2_560,
+        height: 1_440,
+        sampleIndex: 0,
+        phase: 0,
+        deepAvailable: true,
+      }),
+    );
+
+    expect(flight.effectiveIterations).toBeLessThanOrEqual(32);
+    expect(flight.effectiveSteps).toBeLessThanOrEqual(96);
+    expect(flight.effectiveBounces).toBe(1);
+    expect(settled.effectiveIterations).toBeGreaterThan(
+      closeRequest.settings.maxIterations,
+    );
+    expect(settled.effectiveSteps).toBeGreaterThanOrEqual(384);
+    expect(settled.precision.tier).toBe('deep');
+    expect(slot(uniforms, 12)[3]).toBe(1);
+  });
+});
+
+describe('renderer invalidation signatures', () => {
+  it('keeps presentation-only exposure out of all trace signatures', () => {
     const request = classicRequest();
-    const signature = createTraceSignature(request);
-    expect(
-      createTraceSignature({
-        ...request,
-        settings: { ...request.settings, exposure: 3, maxSamples: 17 },
-      }),
-    ).toBe(signature);
-    expect(
-      createTraceSignature({
-        ...request,
-        settings: { ...request.settings, power: 9 },
-      }),
-    ).not.toBe(signature);
+    const changed: RenderRequest = {
+      ...request,
+      settings: { ...request.settings, exposure: 3 },
+    };
+
+    expect(createGeometrySignature(changed)).toBe(createGeometrySignature(request));
+    expect(createRadianceSignature(changed)).toBe(createRadianceSignature(request));
+    expect(createTraceSignature(changed)).toBe(createTraceSignature(request));
   });
 
-  it('preserves aspect ratio while enforcing the settled pixel budget', () => {
+  it('separates geometry changes from radiance changes', () => {
+    const request = classicRequest();
+    const geometry: RenderRequest = {
+      ...request,
+      settings: { ...request.settings, power: 9 },
+    };
+    const radiance: RenderRequest = {
+      ...request,
+      settings: { ...request.settings, viewLightIntensity: 3 },
+    };
+    const moved: RenderRequest = {
+      ...request,
+      camera: { ...request.camera, log2Distance: request.camera.log2Distance - 1 },
+    };
+
+    expect(createGeometrySignature(geometry)).not.toBe(createGeometrySignature(request));
+    expect(createRadianceSignature(geometry)).toBe(createRadianceSignature(request));
+    expect(createGeometrySignature(radiance)).toBe(createGeometrySignature(request));
+    expect(createRadianceSignature(radiance)).not.toBe(createRadianceSignature(request));
+    expect(createGeometrySignature(moved)).not.toBe(createGeometrySignature(request));
+  });
+
+  it('treats palette, bounce, and deterministic seed changes as radiance', () => {
+    const request = classicRequest();
+    const changes: RenderRequest[] = [
+      { ...request, settings: { ...request.settings, maxBounces: 3 } },
+      {
+        ...request,
+        settings: {
+          ...request.settings,
+          palette: ['#000000', '#ffffff', '#ff0000'],
+        },
+      },
+      { ...request, seed: 8 },
+    ];
+
+    for (const changed of changes) {
+      expect(createGeometrySignature(changed)).toBe(createGeometrySignature(request));
+      expect(createRadianceSignature(changed)).not.toBe(createRadianceSignature(request));
+    }
+  });
+});
+
+describe('renderer helpers', () => {
+  it('preserves aspect ratio while enforcing the 2560 by 1440 budget', () => {
     expect(fitRenderSize(1_920, 1_080)).toEqual([1_920, 1_080]);
-    const [width, height] = fitRenderSize(3_840, 2_160);
-    expect(width * height).toBeLessThanOrEqual(2_073_600);
-    expect(width / height).toBeCloseTo(16 / 9, 2);
+    expect(fitRenderSize(3_840, 2_160)).toEqual([2_560, 1_440]);
+    const [width, height] = fitRenderSize(5_000, 3_000);
+    expect(width * height).toBeLessThanOrEqual(MAX_RENDER_PIXELS);
+    expect(width / height).toBeCloseTo(5 / 3, 2);
   });
 
   it('converts six-digit palette colors to normalized RGB', () => {
