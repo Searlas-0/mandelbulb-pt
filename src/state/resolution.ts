@@ -1,6 +1,6 @@
 import type { RendererMode } from './types';
 
-export const MAX_SETTLED_PIXELS = 1920 * 1080;
+export const MAX_SETTLED_PIXELS = 2560 * 1440;
 export const FLIGHT_RENDER_SCALES = [0.4, 0.5, 0.67] as const;
 
 export type FlightRenderScale = (typeof FLIGHT_RENDER_SCALES)[number];

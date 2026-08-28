@@ -5,8 +5,8 @@ export type NumericSettingKey = Exclude<keyof RenderSettings, 'palette'>;
 export type InvalidationKind =
   | 'none'
   | 'presentation'
-  | 'schedule'
-  | 'accumulation';
+  | 'radiance'
+  | 'geometry';
 
 interface NumericRange {
   min: number;
@@ -15,23 +15,18 @@ interface NumericRange {
 }
 
 export const SETTING_LIMITS: Readonly<Record<NumericSettingKey, NumericRange>> = {
-  power: { min: 2, max: 16 },
-  maxIterations: { min: 4, max: 64, integer: true },
+  power: { min: 2, max: 16, integer: true },
+  maxIterations: { min: 4, max: 256, integer: true },
   bailout: { min: 2, max: 64 },
   hitEpsilon: { min: 0.00001, max: 0.01 },
   marchSafety: { min: 0.5, max: 1 },
-  maxSteps: { min: 32, max: 192, integer: true },
+  maxSteps: { min: 32, max: 512, integer: true },
   maxBounces: { min: 1, max: 3, integer: true },
-  maxSamples: { min: 1, max: 1024, integer: true },
-  sunAzimuth: { min: -180, max: 180 },
-  sunElevation: { min: -89, max: 89 },
-  sunAngularRadius: { min: 0.05, max: 10 },
-  sunIntensity: { min: 0, max: 50 },
-  skyIntensity: { min: 0, max: 10 },
+  viewLightIntensity: { min: 0, max: 10 },
+  creviceStrength: { min: 0, max: 0.5 },
+  environmentIntensity: { min: 0, max: 10 },
   palettePhase: { min: 0, max: 1 },
   fovDegrees: { min: 20, max: 100 },
-  aperture: { min: 0, max: 0.2 },
-  focalDistance: { min: 0.1, max: 50 },
   exposure: { min: 0.05, max: 8 },
 };
 
@@ -43,17 +38,12 @@ export const DEFAULT_SETTINGS: RenderSettings = {
   marchSafety: 0.8,
   maxSteps: 192,
   maxBounces: 2,
-  maxSamples: 1024,
-  sunAzimuth: 35,
-  sunElevation: 50,
-  sunAngularRadius: 1,
-  sunIntensity: 7,
-  skyIntensity: 0.65,
+  viewLightIntensity: 2,
+  creviceStrength: 0.2,
+  environmentIntensity: 0.35,
   palette: ['#07131e', '#2ec4b6', '#ffe6b0'],
   palettePhase: 0.25,
   fovDegrees: 42,
-  aperture: 0.008,
-  focalDistance: 3.4,
   exposure: 0.4,
 };
 
@@ -62,9 +52,18 @@ const NUMERIC_SETTING_KEYS = Object.keys(SETTING_LIMITS) as NumericSettingKey[];
 const INVALIDATION_PRIORITY: Readonly<Record<InvalidationKind, number>> = {
   none: 0,
   presentation: 1,
-  schedule: 2,
-  accumulation: 3,
+  radiance: 2,
+  geometry: 3,
 };
+
+const RADIANCE_SETTINGS = new Set<keyof RenderSettings>([
+  'maxBounces',
+  'viewLightIntensity',
+  'creviceStrength',
+  'environmentIntensity',
+  'palette',
+  'palettePhase',
+]);
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
@@ -135,11 +134,11 @@ export function settingInvalidation(key: keyof RenderSettings): InvalidationKind
     return 'presentation';
   }
 
-  if (key === 'maxSamples') {
-    return 'schedule';
+  if (RADIANCE_SETTINGS.has(key)) {
+    return 'radiance';
   }
 
-  return 'accumulation';
+  return 'geometry';
 }
 
 export function mergeInvalidation(

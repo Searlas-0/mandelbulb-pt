@@ -1,25 +1,71 @@
 import {
+  anchorCameraToCenterPick,
+  applyLogDolly,
   cameraStatesEqual,
   cloneCamera,
-  dollyCamera,
+  DEFAULT_WHEEL_PIXELS_PER_OCTAVE,
+  lookCamera,
   orbitCamera,
   panCamera,
   translateCamera,
+  wheelDeltaToLog2Delta,
 } from './math';
-import type { CameraMovement } from './math';
+import type {
+  CameraMovement,
+  CenterSurfacePick,
+  LogDollyBounds,
+} from './math';
 import type { CameraState } from '../state/types';
 
-export type CameraChangeKind = 'orbit' | 'pan' | 'dolly' | 'move' | 'reset';
+export type CameraChangeKind =
+  | 'orbit'
+  | 'look'
+  | 'pan'
+  | 'dolly'
+  | 'move'
+  | 'reset';
 
-export interface CameraControllerOptions {
+export interface GamepadButtonLike {
+  readonly value: number;
+  readonly pressed?: boolean;
+}
+
+export interface GamepadLike {
+  readonly axes: readonly number[];
+  readonly buttons: readonly GamepadButtonLike[];
+  readonly connected?: boolean;
+}
+
+export interface GamepadCameraInput extends CameraMovement {
+  lookX: number;
+  lookY: number;
+  /** Positive dollies out; negative dollies in. */
+  dolly: number;
+  boost: boolean;
+  freezePressed: boolean;
+}
+
+export interface CameraControllerOptions extends LogDollyBounds {
   initialState: CameraState;
   resetState?: CameraState;
   getFovDegrees?: () => number;
   onChange: (camera: CameraState, kind: CameraChangeKind) => void;
   onInteraction?: () => void;
+  onFreezeChange?: (frozen: boolean) => void;
+  onPointerLockChange?: (locked: boolean) => void;
   orbitDegreesPerPixel?: number;
+  lookDegreesPerPixel?: number;
+  gamepadLookDegreesPerSecond?: number;
+  gamepadDollyOctavesPerSecond?: number;
+  gamepadDeadzone?: number;
+  gamepadSmoothingSeconds?: number;
+  wheelPixelsPerOctave?: number;
+  /** Compatibility option, measured in log2-distance units per wheel pixel. */
   dollySensitivity?: number;
   shiftSpeedMultiplier?: number;
+  enablePointerLock?: boolean;
+  enableGamepad?: boolean;
+  getGamepads?: () => readonly (GamepadLike | null)[];
 }
 
 type DragMode = 'orbit' | 'pan';
@@ -34,6 +80,13 @@ const MOVEMENT_CODES = new Set([
   'ShiftLeft',
   'ShiftRight',
 ]);
+
+export const DEFAULT_GAMEPAD_DEADZONE = 0.12;
+export const DEFAULT_GAMEPAD_SMOOTHING_SECONDS = 0.12;
+
+function finiteClamped(value: number | undefined, min: number, max: number): number {
+  return Math.min(max, Math.max(min, Number.isFinite(value) ? (value ?? 0) : 0));
+}
 
 function hasStructuralProperty(
   value: object,
@@ -71,6 +124,104 @@ export function cameraMovementFromKeys(keys: ReadonlySet<string>): CameraMovemen
   };
 }
 
+/** Applies a circular deadzone and cubic response while preserving direction. */
+export function applyRadialDeadzone(
+  x: number,
+  y: number,
+  deadzone = DEFAULT_GAMEPAD_DEADZONE,
+): readonly [number, number] {
+  const safeX = finiteClamped(x, -1, 1);
+  const safeY = finiteClamped(y, -1, 1);
+  const safeDeadzone = finiteClamped(deadzone, 0, 0.95);
+  const magnitude = Math.min(1, Math.hypot(safeX, safeY));
+
+  if (magnitude <= safeDeadzone) {
+    return [0, 0];
+  }
+
+  const linearMagnitude = (magnitude - safeDeadzone) / (1 - safeDeadzone);
+  const remappedMagnitude = linearMagnitude ** 3;
+  const scale = remappedMagnitude / magnitude;
+  return [safeX * scale, safeY * scale];
+}
+
+function buttonValue(gamepad: GamepadLike, index: number): number {
+  const button = gamepad.buttons[index];
+  return button === undefined ? 0 : finiteClamped(button.value, 0, 1);
+}
+
+export function mapGamepadCameraInput(
+  gamepad: GamepadLike,
+  deadzone = DEFAULT_GAMEPAD_DEADZONE,
+): GamepadCameraInput {
+  const [moveRight, moveBackward] = applyRadialDeadzone(
+    gamepad.axes[0] ?? 0,
+    gamepad.axes[1] ?? 0,
+    deadzone,
+  );
+  const [lookX, lookY] = applyRadialDeadzone(
+    gamepad.axes[2] ?? 0,
+    gamepad.axes[3] ?? 0,
+    deadzone,
+  );
+  const boostButton = gamepad.buttons[10];
+  const freezeButton = gamepad.buttons[0];
+
+  return {
+    right: moveRight,
+    forward: -moveBackward,
+    up: buttonValue(gamepad, 5) - buttonValue(gamepad, 4),
+    lookX,
+    lookY,
+    dolly: buttonValue(gamepad, 6) - buttonValue(gamepad, 7),
+    boost: boostButton?.pressed === true || buttonValue(gamepad, 10) > 0.5,
+    freezePressed:
+      freezeButton?.pressed === true || buttonValue(gamepad, 0) > 0.5,
+  };
+}
+
+export function smoothGamepadCameraInput(
+  previous: GamepadCameraInput,
+  target: GamepadCameraInput,
+  deltaSeconds: number,
+  smoothingSeconds = DEFAULT_GAMEPAD_SMOOTHING_SECONDS,
+): GamepadCameraInput {
+  const duration = Math.max(0, Number.isFinite(deltaSeconds) ? deltaSeconds : 0);
+  const timeConstant = Math.max(
+    0,
+    Number.isFinite(smoothingSeconds) ? smoothingSeconds : DEFAULT_GAMEPAD_SMOOTHING_SECONDS,
+  );
+  const amount = timeConstant === 0 ? 1 : 1 - Math.exp(-duration / timeConstant);
+  const interpolate = (from: number, to: number): number => {
+    const value = from + (to - from) * amount;
+    return Math.abs(value) < 0.001 ? 0 : value;
+  };
+
+  return {
+    right: interpolate(previous.right, target.right),
+    forward: interpolate(previous.forward, target.forward),
+    up: interpolate(previous.up, target.up),
+    lookX: interpolate(previous.lookX, target.lookX),
+    lookY: interpolate(previous.lookY, target.lookY),
+    dolly: interpolate(previous.dolly, target.dolly),
+    boost: target.boost,
+    freezePressed: target.freezePressed,
+  };
+}
+
+function emptyGamepadCameraInput(): GamepadCameraInput {
+  return {
+    right: 0,
+    forward: 0,
+    up: 0,
+    lookX: 0,
+    lookY: 0,
+    dolly: 0,
+    boost: false,
+    freezePressed: false,
+  };
+}
+
 export class CameraController {
   private camera: CameraState;
   private resetCamera: CameraState;
@@ -78,13 +229,29 @@ export class CameraController {
   private readonly getFovDegrees: () => number;
   private readonly onChange: CameraControllerOptions['onChange'];
   private readonly onInteraction: () => void;
+  private readonly onFreezeChange: (frozen: boolean) => void;
+  private readonly onPointerLockChange: (locked: boolean) => void;
   private readonly orbitDegreesPerPixel: number;
-  private readonly dollySensitivity: number;
+  private readonly lookDegreesPerPixel: number;
+  private readonly gamepadLookDegreesPerSecond: number;
+  private readonly gamepadDollyOctavesPerSecond: number;
+  private readonly gamepadDeadzone: number;
+  private readonly gamepadSmoothingSeconds: number;
+  private readonly wheelPixelsPerOctave: number;
+  private readonly dollySensitivity: number | null;
   private readonly shiftSpeedMultiplier: number;
+  private readonly enablePointerLock: boolean;
+  private readonly enableGamepad: boolean;
+  private readonly getGamepads: () => readonly (GamepadLike | null)[];
+  private readonly dollyBounds: LogDollyBounds;
   private dragMode: DragMode | null = null;
   private pointerId: number | null = null;
   private previousPointerX = 0;
   private previousPointerY = 0;
+  private pendingCenterPick: CenterSurfacePick | null = null;
+  private smoothedGamepadInput = emptyGamepadCameraInput();
+  private gamepadFreezeButtonDown = false;
+  private frozen = false;
   private disposed = false;
 
   constructor(
@@ -96,9 +263,30 @@ export class CameraController {
     this.getFovDegrees = options.getFovDegrees ?? (() => 42);
     this.onChange = options.onChange;
     this.onInteraction = options.onInteraction ?? (() => undefined);
+    this.onFreezeChange = options.onFreezeChange ?? (() => undefined);
+    this.onPointerLockChange = options.onPointerLockChange ?? (() => undefined);
     this.orbitDegreesPerPixel = options.orbitDegreesPerPixel ?? 0.22;
-    this.dollySensitivity = options.dollySensitivity ?? 0.0015;
+    this.lookDegreesPerPixel = options.lookDegreesPerPixel ?? 0.12;
+    this.gamepadLookDegreesPerSecond = options.gamepadLookDegreesPerSecond ?? 100;
+    this.gamepadDollyOctavesPerSecond = options.gamepadDollyOctavesPerSecond ?? 2;
+    this.gamepadDeadzone = options.gamepadDeadzone ?? DEFAULT_GAMEPAD_DEADZONE;
+    this.gamepadSmoothingSeconds =
+      options.gamepadSmoothingSeconds ?? DEFAULT_GAMEPAD_SMOOTHING_SECONDS;
+    this.wheelPixelsPerOctave = options.wheelPixelsPerOctave ?? DEFAULT_WHEEL_PIXELS_PER_OCTAVE;
+    this.dollySensitivity = options.dollySensitivity ?? null;
     this.shiftSpeedMultiplier = options.shiftSpeedMultiplier ?? 4;
+    this.enablePointerLock = options.enablePointerLock ?? true;
+    this.enableGamepad = options.enableGamepad ?? true;
+    this.getGamepads = options.getGamepads ?? (() => {
+      if (typeof navigator === 'undefined' || typeof navigator.getGamepads !== 'function') {
+        return [];
+      }
+      return navigator.getGamepads();
+    });
+    this.dollyBounds = {
+      minLog2Distance: options.minLog2Distance,
+      maxLog2Distance: options.maxLog2Distance,
+    };
     this.attach();
   }
 
@@ -106,8 +294,17 @@ export class CameraController {
     return cloneCamera(this.camera);
   }
 
+  get isFrozen(): boolean {
+    return this.frozen;
+  }
+
+  get isPointerLocked(): boolean {
+    return typeof document !== 'undefined' && document.pointerLockElement === this.element;
+  }
+
   setState(camera: CameraState, useAsReset = false): void {
     this.camera = cloneCamera(camera);
+    this.pendingCenterPick = null;
     if (useAsReset) {
       this.resetCamera = cloneCamera(camera);
     }
@@ -117,34 +314,161 @@ export class CameraController {
     this.resetCamera = cloneCamera(camera);
   }
 
+  /** Supplies a fresh center hit for the next inward wheel gesture. */
+  setCenterSurfacePick(pick: CenterSurfacePick | null): void {
+    this.pendingCenterPick = pick === null
+      ? null
+      : {
+          ...pick,
+          point: pick.point === undefined ? undefined : [...pick.point],
+          normal: pick.normal === undefined ? undefined : [...pick.normal],
+        };
+  }
+
+  clearCenterSurfacePick(): void {
+    this.pendingCenterPick = null;
+  }
+
+  setFrozen(frozen: boolean): void {
+    if (this.frozen === frozen) {
+      return;
+    }
+
+    this.frozen = frozen;
+    this.clearTransientInput();
+    if (frozen) {
+      this.exitPointerLock();
+    }
+    this.onFreezeChange(frozen);
+  }
+
+  freeze(): void {
+    this.setFrozen(true);
+  }
+
+  unfreeze(): void {
+    this.setFrozen(false);
+  }
+
+  requestPointerLock(): void {
+    if (
+      this.frozen ||
+      this.disposed ||
+      !this.enablePointerLock ||
+      typeof this.element.requestPointerLock !== 'function'
+    ) {
+      return;
+    }
+
+    try {
+      const request = this.element.requestPointerLock();
+      if (request instanceof Promise) {
+        void request.catch(() => undefined);
+      }
+    } catch {
+      // Browser policy may reject pointer lock without a user activation.
+    }
+  }
+
+  exitPointerLock(): void {
+    if (
+      typeof document !== 'undefined' &&
+      document.pointerLockElement === this.element &&
+      typeof document.exitPointerLock === 'function'
+    ) {
+      document.exitPointerLock();
+    }
+  }
+
   reset(): void {
+    this.clearTransientInput();
     this.camera = cloneCamera(this.resetCamera);
     this.emitChange('reset');
   }
 
   update(deltaSeconds: number): boolean {
-    const movement = cameraMovementFromKeys(this.pressedKeys);
-    const hasMovement = movement.right !== 0 || movement.forward !== 0 || movement.up !== 0;
-
-    if (!hasMovement) {
+    if (this.disposed) {
       return false;
     }
 
-    const boosted = this.pressedKeys.has('ShiftLeft') || this.pressedKeys.has('ShiftRight');
-    const next = translateCamera(
-      this.camera,
-      movement,
-      deltaSeconds,
-      boosted ? this.shiftSpeedMultiplier : 1,
-    );
+    const gamepad = this.enableGamepad
+      ? this.getGamepads().find((candidate) => candidate?.connected !== false) ?? null
+      : null;
+    const rawGamepadInput = gamepad === null
+      ? emptyGamepadCameraInput()
+      : mapGamepadCameraInput(gamepad, this.gamepadDeadzone);
+    const duration = Math.min(0.1, Math.max(0, Number.isFinite(deltaSeconds) ? deltaSeconds : 0));
+    const freezeRisingEdge =
+      rawGamepadInput.freezePressed && !this.gamepadFreezeButtonDown;
+    this.gamepadFreezeButtonDown = rawGamepadInput.freezePressed;
 
-    if (cameraStatesEqual(next, this.camera)) {
+    if (freezeRisingEdge) {
+      this.setFrozen(!this.frozen);
+    }
+    if (this.frozen) {
+      return false;
+    }
+
+    this.smoothedGamepadInput = smoothGamepadCameraInput(
+      this.smoothedGamepadInput,
+      rawGamepadInput,
+      duration,
+      this.gamepadSmoothingSeconds,
+    );
+    const gamepadInput = this.smoothedGamepadInput;
+    const keyboardMovement = cameraMovementFromKeys(this.pressedKeys);
+    let next = this.camera;
+    let kind: CameraChangeKind | null = null;
+
+    if (gamepadInput.lookX !== 0 || gamepadInput.lookY !== 0) {
+      next = lookCamera(
+        next,
+        -gamepadInput.lookX * this.gamepadLookDegreesPerSecond * duration,
+        gamepadInput.lookY * this.gamepadLookDegreesPerSecond * duration,
+      );
+      kind = 'look';
+    }
+
+    if (gamepadInput.dolly !== 0) {
+      const deltaLog2 =
+        gamepadInput.dolly * this.gamepadDollyOctavesPerSecond * duration;
+      if (deltaLog2 < 0 && this.pendingCenterPick !== null) {
+        next = anchorCameraToCenterPick(next, this.pendingCenterPick);
+      }
+      this.pendingCenterPick = null;
+      next = applyLogDolly(next, deltaLog2, this.dollyBounds);
+      kind = 'dolly';
+    }
+
+    const movement: CameraMovement = {
+      right: finiteClamped(keyboardMovement.right + gamepadInput.right, -1, 1),
+      forward: finiteClamped(keyboardMovement.forward + gamepadInput.forward, -1, 1),
+      up: finiteClamped(keyboardMovement.up + gamepadInput.up, -1, 1),
+    };
+    const hasMovement = movement.right !== 0 || movement.forward !== 0 || movement.up !== 0;
+
+    if (hasMovement) {
+      const boosted =
+        gamepadInput.boost ||
+        this.pressedKeys.has('ShiftLeft') ||
+        this.pressedKeys.has('ShiftRight');
+      next = translateCamera(
+        next,
+        movement,
+        duration,
+        boosted ? this.shiftSpeedMultiplier : 1,
+      );
+      kind = 'move';
+    }
+
+    if (kind === null || cameraStatesEqual(next, this.camera)) {
       return false;
     }
 
     this.camera = next;
+    this.pendingCenterPick = null;
     this.onInteraction();
-    this.emitChange('move');
+    this.emitChange(kind);
     return true;
   }
 
@@ -160,10 +484,12 @@ export class CameraController {
     this.element.removeEventListener('pointercancel', this.handlePointerEnd);
     this.element.removeEventListener('wheel', this.handleWheel);
     this.element.removeEventListener('contextmenu', this.handleContextMenu);
+    document.removeEventListener('mousemove', this.handleLockedMouseMove);
+    document.removeEventListener('pointerlockchange', this.handlePointerLockChange);
     window.removeEventListener('keydown', this.handleKeyDown);
     window.removeEventListener('keyup', this.handleKeyUp);
     window.removeEventListener('blur', this.handleWindowBlur);
-    this.pressedKeys.clear();
+    this.clearTransientInput();
   }
 
   private attach(): void {
@@ -173,9 +499,27 @@ export class CameraController {
     this.element.addEventListener('pointercancel', this.handlePointerEnd);
     this.element.addEventListener('wheel', this.handleWheel, { passive: false });
     this.element.addEventListener('contextmenu', this.handleContextMenu);
+    document.addEventListener('mousemove', this.handleLockedMouseMove);
+    document.addEventListener('pointerlockchange', this.handlePointerLockChange);
     window.addEventListener('keydown', this.handleKeyDown);
     window.addEventListener('keyup', this.handleKeyUp);
     window.addEventListener('blur', this.handleWindowBlur);
+  }
+
+  private clearTransientInput(): void {
+    this.pressedKeys.clear();
+    this.pendingCenterPick = null;
+    this.smoothedGamepadInput = emptyGamepadCameraInput();
+    this.dragMode = null;
+
+    if (
+      this.pointerId !== null &&
+      typeof this.element.hasPointerCapture === 'function' &&
+      this.element.hasPointerCapture(this.pointerId)
+    ) {
+      this.element.releasePointerCapture(this.pointerId);
+    }
+    this.pointerId = null;
   }
 
   private emitChange(kind: CameraChangeKind): void {
@@ -183,7 +527,19 @@ export class CameraController {
   }
 
   private readonly handlePointerDown = (event: PointerEvent): void => {
-    if (event.button !== 0 && event.button !== 1 && event.button !== 2) {
+    if (
+      this.frozen ||
+      this.isPointerLocked ||
+      (event.button !== 0 && event.button !== 1 && event.button !== 2)
+    ) {
+      return;
+    }
+
+    this.pendingCenterPick = null;
+    if (event.button === 0 && this.enablePointerLock) {
+      this.requestPointerLock();
+      this.onInteraction();
+      event.preventDefault();
       return;
     }
 
@@ -197,7 +553,11 @@ export class CameraController {
   };
 
   private readonly handlePointerMove = (event: PointerEvent): void => {
-    if (this.dragMode === null || event.pointerId !== this.pointerId) {
+    if (
+      this.frozen ||
+      this.dragMode === null ||
+      event.pointerId !== this.pointerId
+    ) {
       return;
     }
 
@@ -244,10 +604,57 @@ export class CameraController {
     this.pointerId = null;
   };
 
-  private readonly handleWheel = (event: WheelEvent): void => {
-    this.camera = dollyCamera(this.camera, event.deltaY, this.dollySensitivity);
+  private readonly handleLockedMouseMove = (event: MouseEvent): void => {
+    if (this.frozen || !this.isPointerLocked) {
+      return;
+    }
+
+    const next = lookCamera(
+      this.camera,
+      -event.movementX * this.lookDegreesPerPixel,
+      event.movementY * this.lookDegreesPerPixel,
+    );
+    if (cameraStatesEqual(next, this.camera)) {
+      return;
+    }
+
+    this.camera = next;
+    this.pendingCenterPick = null;
     this.onInteraction();
-    this.emitChange('dolly');
+    this.emitChange('look');
+  };
+
+  private readonly handlePointerLockChange = (): void => {
+    this.clearTransientInput();
+    this.onPointerLockChange(this.isPointerLocked);
+  };
+
+  private readonly handleWheel = (event: WheelEvent): void => {
+    if (this.frozen) {
+      return;
+    }
+
+    const deltaLog2 = this.dollySensitivity === null
+      ? wheelDeltaToLog2Delta(
+          event.deltaY,
+          event.deltaMode,
+          this.element.clientHeight,
+          this.wheelPixelsPerOctave,
+        )
+      : event.deltaY * this.dollySensitivity;
+    let next = this.camera;
+
+    if (deltaLog2 < 0 && this.pendingCenterPick !== null) {
+      next = anchorCameraToCenterPick(next, this.pendingCenterPick);
+    }
+    this.pendingCenterPick = null;
+    next = applyLogDolly(next, deltaLog2, this.dollyBounds);
+
+    if (!cameraStatesEqual(next, this.camera)) {
+      this.camera = next;
+      this.onInteraction();
+      this.emitChange('dolly');
+    }
     event.preventDefault();
   };
 
@@ -257,6 +664,16 @@ export class CameraController {
 
   private readonly handleKeyDown = (event: KeyboardEvent): void => {
     if (isEditableTarget(event.target)) {
+      return;
+    }
+
+    if (event.code === 'KeyF' && !event.repeat) {
+      this.setFrozen(!this.frozen);
+      event.preventDefault();
+      return;
+    }
+
+    if (this.frozen) {
       return;
     }
 
@@ -279,6 +696,6 @@ export class CameraController {
   };
 
   private readonly handleWindowBlur = (): void => {
-    this.pressedKeys.clear();
+    this.clearTransientInput();
   };
 }

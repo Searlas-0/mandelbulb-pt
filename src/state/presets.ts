@@ -19,19 +19,14 @@ export const PRESETS: Readonly<Record<PresetId, PresetDefinition>> = {
   classic: {
     id: 'classic',
     name: 'Classic',
-    description: 'The canonical power-eight bulb in cool museum lighting.',
+    description: 'The canonical power-eight bulb in a cool mineral palette.',
     settings: presetSettings({
       power: 8,
       maxIterations: 36,
       bailout: 4,
       palette: ['#07131e', '#2ec4b6', '#ffe6b0'],
       palettePhase: 0.25,
-      sunAzimuth: 35,
-      sunElevation: 50,
-      sunAngularRadius: 1,
       maxBounces: 2,
-      aperture: 0.008,
-      focalDistance: 3.4,
     }),
     camera: createOrbitCamera({
       yawDegrees: 35,
@@ -42,19 +37,14 @@ export const PRESETS: Readonly<Record<PresetId, PresetDefinition>> = {
   ember: {
     id: 'ember',
     name: 'Ember',
-    description: 'A lower-order, warm-toned form with a broad evening sun.',
+    description: 'A lower-order form with warm copper and gold tones.',
     settings: presetSettings({
       power: 6,
       maxIterations: 42,
       bailout: 4,
       palette: ['#160b10', '#ff7043', '#ffd166'],
       palettePhase: 0.58,
-      sunAzimuth: -40,
-      sunElevation: 28,
-      sunAngularRadius: 1.8,
       maxBounces: 2,
-      aperture: 0.015,
-      focalDistance: 3.2,
     }),
     camera: createOrbitCamera({
       yawDegrees: -35,
@@ -65,19 +55,14 @@ export const PRESETS: Readonly<Record<PresetId, PresetDefinition>> = {
   abyss: {
     id: 'abyss',
     name: 'Abyss',
-    description: 'A tightly folded power-ten bulb under violet-cyan light.',
+    description: 'A tightly folded power-ten bulb in violet and cyan.',
     settings: presetSettings({
       power: 10,
       maxIterations: 48,
       bailout: 6,
       palette: ['#040817', '#7b61ff', '#5ce1e6'],
       palettePhase: 0.1,
-      sunAzimuth: 120,
-      sunElevation: 38,
-      sunAngularRadius: 0.7,
       maxBounces: 3,
-      aperture: 0.005,
-      focalDistance: 3.6,
     }),
     camera: createOrbitCamera({
       yawDegrees: 120,

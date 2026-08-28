@@ -14,24 +14,26 @@ export interface RenderSettings {
   marchSafety: number;
   maxSteps: number;
   maxBounces: number;
-  maxSamples: number;
-  sunAzimuth: number;
-  sunElevation: number;
-  sunAngularRadius: number;
-  sunIntensity: number;
-  skyIntensity: number;
+  viewLightIntensity: number;
+  creviceStrength: number;
+  environmentIntensity: number;
   palette: Palette;
   palettePhase: number;
   fovDegrees: number;
-  aperture: number;
-  focalDistance: number;
   exposure: number;
 }
 
 export interface CameraState {
-  position: Vec3;
-  target: Vec3;
-  moveSpeed: number;
+  /** Point about which orbit controls rotate, expressed in rebased world space. */
+  pivot: Vec3;
+  /** Azimuth of the camera position around the pivot in the Z-up frame. */
+  yawDegrees: number;
+  /** Elevation of the camera position around the pivot in the Z-up frame. */
+  pitchDegrees: number;
+  /** Base-two logarithm of the camera-to-pivot distance. */
+  log2Distance: number;
+  /** Fraction of the current camera distance travelled per second. */
+  movementRate: number;
 }
 
 export interface PresetDefinition {

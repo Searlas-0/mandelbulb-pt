@@ -1,69 +1,175 @@
-import { describe, expect, it } from 'vitest';
-import { cameraMovementFromKeys, isEditableTarget } from './controller';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  applyRadialDeadzone,
+  CameraController,
+  cameraMovementFromKeys,
+  isEditableTarget,
+  mapGamepadCameraInput,
+  smoothGamepadCameraInput,
+} from './controller';
+import {
+  anchorCameraToCenterPick,
+  applyLogDolly,
   cameraStatesEqual,
   createOrbitCamera,
-  dollyCamera,
   getCameraBasis,
   getCameraOrbit,
-  lengthVec3,
+  getCameraPose,
+  lookCamera,
   orbitCamera,
   panCamera,
-  subtractVec3,
+  rebaseCamera,
+  retargetCamera,
   translateCamera,
+  wheelDeltaToLog2Delta,
 } from './math';
 
-describe('Z-up camera math', () => {
-  it('constructs a camera from yaw, pitch, and orbit distance', () => {
+class FakeEventTarget {
+  private readonly listeners = new Map<string, Set<(event: unknown) => void>>();
+
+  addEventListener(type: string, listener: EventListenerOrEventListenerObject | null): void {
+    if (listener === null) {
+      return;
+    }
+    const callback = typeof listener === 'function'
+      ? listener as (event: unknown) => void
+      : (event: unknown) => listener.handleEvent(event as Event);
+    const listeners = this.listeners.get(type) ?? new Set<(event: unknown) => void>();
+    listeners.add(callback);
+    this.listeners.set(type, listeners);
+  }
+
+  removeEventListener(): void {}
+
+  dispatch(type: string, event: unknown): void {
+    for (const listener of this.listeners.get(type) ?? []) {
+      listener(event);
+    }
+  }
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+describe('canonical Z-up camera math', () => {
+  it('stores orbit parameters and derives the renderer pose', () => {
     const camera = createOrbitCamera({
       yawDegrees: 0,
       pitchDegrees: 0,
-      distance: 3,
+      distance: 4,
     });
 
-    expect(camera.position).toEqual([3, 0, 0]);
-    expect(camera.target).toEqual([0, 0, 0]);
-    const basis = getCameraBasis(camera);
-    expect(basis.forward).toEqual([-1, 0, 0]);
-    expect(basis.right[0]).toBeCloseTo(0);
-    expect(basis.right[1]).toBeCloseTo(1);
-    expect(basis.right[2]).toBeCloseTo(0);
-    expect(basis.up).toEqual([0, 0, 1]);
+    expect(camera).toEqual({
+      pivot: [0, 0, 0],
+      yawDegrees: 0,
+      pitchDegrees: 0,
+      log2Distance: 2,
+      movementRate: 0.37,
+    });
+    expect(getCameraPose(camera)).toMatchObject({
+      position: [4, 0, 0],
+      target: [0, 0, 0],
+      forward: [-1, 0, 0],
+      up: [0, 0, 1],
+      distance: 4,
+    });
+    expect(getCameraBasis(camera).right).toEqual([0, 1, 0]);
   });
 
-  it('orbits around the target and clamps away from the Z-up poles', () => {
+  it('orbits around a fixed pivot and clamps away from the Z-up poles', () => {
     const initial = createOrbitCamera({ yawDegrees: 0, pitchDegrees: 0, distance: 3 });
     const yawed = orbitCamera(initial, 90, 0);
     const pitched = orbitCamera(initial, 0, 200);
 
-    expect(yawed.position[0]).toBeCloseTo(0);
-    expect(yawed.position[1]).toBeCloseTo(3);
-    expect(getCameraOrbit(pitched).pitchDegrees).toBeCloseTo(89);
+    expect(getCameraPose(yawed).position[0]).toBeCloseTo(0);
+    expect(getCameraPose(yawed).position[1]).toBeCloseTo(3);
+    expect(yawed.pivot).toEqual(initial.pivot);
+    expect(getCameraOrbit(pitched).pitchDegrees).toBe(89);
     expect(getCameraOrbit(pitched).distance).toBeCloseTo(3);
   });
 
-  it('pans and translates position and target together', () => {
-    const initial = createOrbitCamera({ yawDegrees: 15, pitchDegrees: 10, distance: 3 });
-    const panned = panCamera(initial, 30, -20, 800, 45);
-    const moved = translateCamera(initial, { right: 0, forward: 1, up: 0 }, 0.1);
+  it('performs FPS look in place instead of orbiting the camera position', () => {
+    const initial = createOrbitCamera({ yawDegrees: 25, pitchDegrees: 10, distance: 3 });
+    const initialPose = getCameraPose(initial);
+    const looked = lookCamera(initial, -20, 8);
+    const lookedPose = getCameraPose(looked);
 
-    expect(lengthVec3(subtractVec3(panned.position, panned.target))).toBeCloseTo(3);
-    expect(lengthVec3(subtractVec3(moved.position, moved.target))).toBeCloseTo(3);
-    expect(cameraStatesEqual(panned, initial)).toBe(false);
-    expect(cameraStatesEqual(moved, initial)).toBe(false);
+    expect(lookedPose.position[0]).toBeCloseTo(initialPose.position[0], 10);
+    expect(lookedPose.position[1]).toBeCloseTo(initialPose.position[1], 10);
+    expect(lookedPose.position[2]).toBeCloseTo(initialPose.position[2], 10);
+    expect(looked.yawDegrees).toBe(5);
+    expect(looked.pitchDegrees).toBe(18);
+    expect(looked.pivot).not.toEqual(initial.pivot);
   });
 
-  it('dollies exponentially within the safe distance interval', () => {
-    const initial = createOrbitCamera({ yawDegrees: 0, pitchDegrees: 0, distance: 3 });
-    const closer = dollyCamera(initial, -200);
-    const farther = dollyCamera(initial, 200);
+  it('pans at pixel scale and moves at a distance-relative rate', () => {
+    const near = createOrbitCamera({
+      yawDegrees: 0,
+      pitchDegrees: 0,
+      distance: 2,
+      movementRate: 0.5,
+    });
+    const far = createOrbitCamera({
+      yawDegrees: 0,
+      pitchDegrees: 0,
+      distance: 8,
+      movementRate: 0.5,
+    });
+    const panned = panCamera(near, 30, -20, 800, 45);
+    const movedNear = translateCamera(near, { right: 0, forward: 1, up: 0 }, 0.1);
+    const movedFar = translateCamera(far, { right: 0, forward: 1, up: 0 }, 0.1);
 
-    expect(getCameraOrbit(closer).distance).toBeLessThan(3);
-    expect(getCameraOrbit(farther).distance).toBeGreaterThan(3);
+    expect(panned.log2Distance).toBe(near.log2Distance);
+    expect(panned.pivot).not.toEqual(near.pivot);
+    expect(movedNear.pivot[0]).toBeCloseTo(-0.1);
+    expect(movedFar.pivot[0]).toBeCloseTo(-0.4);
+  });
+
+  it('uses logarithmic wheel octaves with explicit deep-dolly bounds', () => {
+    const initial = createOrbitCamera({ yawDegrees: 0, pitchDegrees: 0, distance: 4 });
+    const closer = applyLogDolly(initial, wheelDeltaToLog2Delta(-480));
+    const farther = applyLogDolly(initial, wheelDeltaToLog2Delta(480));
+    const bounded = applyLogDolly(initial, -100, { minLog2Distance: -12 });
+
+    expect(getCameraOrbit(closer).distance).toBeCloseTo(2);
+    expect(getCameraOrbit(farther).distance).toBeCloseTo(8);
+    expect(bounded.log2Distance).toBe(-12);
+    expect(wheelDeltaToLog2Delta(3, 1)).toBeCloseTo(0.1);
+  });
+
+  it('anchors an inward dolly to a center-ray surface without a pose jump', () => {
+    const initial = createOrbitCamera({
+      yawDegrees: 30,
+      pitchDegrees: 12,
+      distance: 4,
+    });
+    const initialPose = getCameraPose(initial);
+    const anchored = anchorCameraToCenterPick(initial, { distance: 1.25 });
+    const anchoredPose = getCameraPose(anchored);
+
+    expect(anchoredPose.position[0]).toBeCloseTo(initialPose.position[0], 10);
+    expect(anchoredPose.position[1]).toBeCloseTo(initialPose.position[1], 10);
+    expect(anchoredPose.position[2]).toBeCloseTo(initialPose.position[2], 10);
+    expect(anchoredPose.distance).toBeCloseTo(1.25);
+    expect(anchored.yawDegrees).toBeCloseTo(initial.yawDegrees);
+    expect(anchored.pitchDegrees).toBeCloseTo(initial.pitchDegrees);
+  });
+
+  it('supports arbitrary retargeting, coordinate rebasing, and circular yaw equality', () => {
+    const initial = createOrbitCamera({ yawDegrees: 0, pitchDegrees: 0, distance: 4 });
+    const retargeted = retargetCamera(initial, [3, 0, 0]);
+    const rebased = rebaseCamera(retargeted, [2, -1, 0.5]);
+    const wrapped = { ...initial, yawDegrees: 360 };
+
+    expect(getCameraPose(retargeted).position).toEqual(getCameraPose(initial).position);
+    expect(getCameraPose(retargeted).distance).toBeCloseTo(1);
+    expect(rebased.pivot).toEqual([1, 1, -0.5]);
+    expect(cameraStatesEqual(initial, wrapped)).toBe(true);
   });
 });
 
-describe('keyboard policy', () => {
+describe('keyboard and gamepad policy', () => {
   it('maps WASD and QE to local and vertical movement', () => {
     expect(cameraMovementFromKeys(new Set(['KeyW', 'KeyA', 'KeyE']))).toEqual({
       right: -1,
@@ -86,5 +192,118 @@ describe('keyboard policy', () => {
     expect(isEditableTarget(target('DIV', true))).toBe(true);
     expect(isEditableTarget(target('CANVAS'))).toBe(false);
     expect(isEditableTarget(null)).toBe(false);
+  });
+
+  it('filters sticks radially and maps the standard gamepad layout', () => {
+    expect(applyRadialDeadzone(0.08, 0.08)).toEqual([0, 0]);
+    const filtered = applyRadialDeadzone(0.5, 0);
+    expect(filtered[0]).toBeGreaterThan(0);
+    expect(filtered[0]).toBeLessThan(0.5);
+
+    const buttons = Array.from({ length: 11 }, () => ({ value: 0, pressed: false }));
+    buttons[0] = { value: 1, pressed: true };
+    buttons[5] = { value: 0.75, pressed: true };
+    buttons[6] = { value: 0.25, pressed: true };
+    buttons[7] = { value: 0.75, pressed: true };
+    buttons[10] = { value: 1, pressed: true };
+    const input = mapGamepadCameraInput({
+      axes: [0.5, -0.5, 0.4, -0.25],
+      buttons,
+    });
+
+    expect(input.right).toBeGreaterThan(0);
+    expect(input.forward).toBeGreaterThan(0);
+    expect(input.up).toBe(0.75);
+    expect(input.dolly).toBe(-0.5);
+    expect(input.lookX).toBeGreaterThan(0);
+    expect(input.lookY).toBeLessThan(0);
+    expect(input.boost).toBe(true);
+    expect(input.freezePressed).toBe(true);
+
+    const smoothed = smoothGamepadCameraInput(
+      {
+        right: 0,
+        forward: 0,
+        up: 0,
+        lookX: 0,
+        lookY: 0,
+        dolly: 0,
+        boost: false,
+        freezePressed: false,
+      },
+      input,
+      0.12,
+    );
+    expect(smoothed.right).toBeGreaterThan(0);
+    expect(smoothed.right).toBeLessThan(input.right);
+    expect(smoothed.freezePressed).toBe(true);
+  });
+});
+
+describe('CameraController interaction policy', () => {
+  it('locks on primary click and toggles freeze through F and gamepad A edges', () => {
+    const fakeDocument = Object.assign(new FakeEventTarget(), {
+      pointerLockElement: null as unknown,
+      exitPointerLock: vi.fn(),
+    });
+    const fakeWindow = new FakeEventTarget();
+    const requestPointerLock = vi.fn(() => Promise.resolve());
+    const element = Object.assign(new FakeEventTarget(), {
+      clientHeight: 800,
+      requestPointerLock,
+      setPointerCapture: vi.fn(),
+      hasPointerCapture: vi.fn(() => false),
+      releasePointerCapture: vi.fn(),
+    });
+    vi.stubGlobal('document', fakeDocument);
+    vi.stubGlobal('window', fakeWindow);
+
+    const buttons = Array.from({ length: 11 }, () => ({ value: 0, pressed: false }));
+    const gamepad = { axes: [0, 0, 0, 0], buttons };
+    const freezeChanges = vi.fn();
+    const controller = new CameraController(element as unknown as HTMLElement, {
+      initialState: createOrbitCamera({ yawDegrees: 0, pitchDegrees: 0, distance: 4 }),
+      onChange: vi.fn(),
+      onFreezeChange: freezeChanges,
+      getGamepads: () => [gamepad],
+    });
+    const preventDefault = vi.fn();
+
+    element.dispatch('pointerdown', {
+      button: 0,
+      pointerId: 1,
+      clientX: 0,
+      clientY: 0,
+      preventDefault,
+    });
+    expect(requestPointerLock).toHaveBeenCalledTimes(1);
+
+    const pressF = (): void => fakeWindow.dispatch('keydown', {
+      code: 'KeyF',
+      repeat: false,
+      target: { tagName: 'CANVAS' },
+      preventDefault,
+    });
+    pressF();
+    expect(controller.isFrozen).toBe(true);
+    pressF();
+    expect(controller.isFrozen).toBe(false);
+
+    buttons[0] = { value: 1, pressed: true };
+    controller.update(1 / 60);
+    expect(controller.isFrozen).toBe(true);
+    buttons[0] = { value: 0, pressed: false };
+    controller.update(1 / 60);
+    buttons[0] = { value: 1, pressed: true };
+    controller.update(1 / 60);
+    expect(controller.isFrozen).toBe(false);
+    expect(freezeChanges.mock.calls.map(([frozen]) => frozen)).toEqual([
+      true,
+      false,
+      true,
+      false,
+    ]);
+
+    controller.dispose();
   });
 });

@@ -46,13 +46,12 @@ describe('render mode policy', () => {
     expect(controller.update(350).mode).toBe('converging');
   });
 
-  it('uses coarse one-bounce pinhole settings only in flight', () => {
+  it('uses coarse one-bounce geometry only in flight', () => {
     const flight = settingsForMode(DEFAULT_SETTINGS, 'flight');
     const converging = settingsForMode(DEFAULT_SETTINGS, 'converging');
 
     expect(flight.maxBounces).toBe(1);
     expect(flight.hitEpsilon).toBe(FLIGHT_HIT_EPSILON);
-    expect(flight.aperture).toBe(0);
     expect(converging).toEqual(DEFAULT_SETTINGS);
     expect(flight.palette).not.toBe(DEFAULT_SETTINGS.palette);
   });

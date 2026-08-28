@@ -25,7 +25,6 @@ export function settingsForMode(
   if (mode === 'flight') {
     effective.maxBounces = 1;
     effective.hitEpsilon = Math.max(effective.hitEpsilon, FLIGHT_HIT_EPSILON);
-    effective.aperture = 0;
   }
 
   return effective;

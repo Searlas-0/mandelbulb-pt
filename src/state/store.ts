@@ -77,14 +77,14 @@ export class ApplicationStateStore {
       camera: nextCamera,
       activePreset: null,
     };
-    this.emit(previous, 'camera', 'accumulation');
+    this.emit(previous, 'camera', 'geometry');
     return true;
   }
 
   selectPreset(presetId: PresetId): void {
     const previous = cloneApplicationState(this.current);
     this.current = createStateFromPreset(presetId);
-    this.emit(previous, 'preset', 'accumulation');
+    this.emit(previous, 'preset', 'geometry');
   }
 
   applyPreset(presetId: PresetId): void {

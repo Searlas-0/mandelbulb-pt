@@ -47,13 +47,13 @@ describe('presets', () => {
   it('returns independent state snapshots', () => {
     const state = createStateFromPreset('classic');
     state.settings.palette[0] = '#ffffff';
-    state.camera.position[0] = 999;
+    state.camera.pivot[0] = 999;
 
     expect(PRESETS.classic.settings.palette[0]).toBe('#07131e');
-    expect(PRESETS.classic.camera.position[0]).not.toBe(999);
+    expect(PRESETS.classic.camera.pivot[0]).not.toBe(999);
   });
 
-  it('applies a preset atomically with one accumulation invalidation', () => {
+  it('applies a preset atomically with one geometry invalidation', () => {
     const store = new ApplicationStateStore(createStateFromPreset('classic'));
     const listener = vi.fn();
     store.subscribe(listener);
@@ -64,7 +64,7 @@ describe('presets', () => {
 
     expect(listener).toHaveBeenCalledTimes(1);
     expect(listener).toHaveBeenCalledWith(
-      expect.objectContaining({ source: 'preset', invalidation: 'accumulation' }),
+      expect.objectContaining({ source: 'preset', invalidation: 'geometry' }),
     );
     expect(store.state).toMatchObject({
       activePreset: 'ember',
@@ -79,7 +79,7 @@ describe('presets', () => {
 
     expect(store.patchSettings({ exposure: 2 })).toBe('presentation');
     expect(store.patchSettings({ exposure: 2 })).toBe('none');
-    expect(store.patchSettings({ maxSamples: 64 })).toBe('schedule');
+    expect(store.patchSettings({ environmentIntensity: 0.8 })).toBe('radiance');
     expect(listener).toHaveBeenCalledTimes(2);
     expect(store.state.activePreset).toBeNull();
   });

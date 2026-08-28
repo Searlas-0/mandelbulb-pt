@@ -8,7 +8,7 @@ import {
 } from './resolution';
 
 describe('render resolution policy', () => {
-  it('caps settled allocation at 1080p while preserving aspect ratio', () => {
+  it('caps settled allocation at 2560 by 1440 while preserving aspect ratio', () => {
     const resolution = computeRenderResolution({
       cssWidth: 3840,
       cssHeight: 2160,
@@ -17,11 +17,11 @@ describe('render resolution policy', () => {
     });
 
     expect(resolution).toMatchObject({
-      width: 1920,
-      height: 1080,
+      width: 2560,
+      height: 1440,
       displayWidth: 3840,
       displayHeight: 2160,
-      renderScale: 0.5,
+      renderScale: 2 / 3,
     });
     expect(resolution.width * resolution.height).toBeLessThanOrEqual(MAX_SETTLED_PIXELS);
   });
