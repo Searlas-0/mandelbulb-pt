@@ -21,10 +21,15 @@ export const SETTING_LIMITS: Readonly<Record<NumericSettingKey, NumericRange>> =
   hitEpsilon: { min: 0.00001, max: 0.01 },
   marchSafety: { min: 0.5, max: 1 },
   maxSteps: { min: 32, max: 512, integer: true },
-  maxBounces: { min: 1, max: 3, integer: true },
+  maxBounces: { min: 1, max: 8, integer: true },
   viewLightIntensity: { min: 0, max: 10 },
   creviceStrength: { min: 0, max: 0.5 },
   environmentIntensity: { min: 0, max: 10 },
+  roughness: { min: 0.08, max: 1 },
+  specularF0: { min: 0, max: 0.16 },
+  domeAngularRadius: { min: 15, max: 89 },
+  denoiseStrength: { min: 0, max: 1 },
+  aperture: { min: 0, max: 0.08 },
   palettePhase: { min: 0, max: 1 },
   fovDegrees: { min: 20, max: 100 },
   exposure: { min: 0.05, max: 8 },
@@ -37,12 +42,17 @@ export const DEFAULT_SETTINGS: RenderSettings = {
   hitEpsilon: 0.0005,
   marchSafety: 0.8,
   maxSteps: 192,
-  maxBounces: 2,
-  viewLightIntensity: 2,
-  creviceStrength: 0.2,
-  environmentIntensity: 0.35,
-  palette: ['#07131e', '#2ec4b6', '#ffe6b0'],
-  palettePhase: 0.25,
+  maxBounces: 5,
+  viewLightIntensity: 1.65,
+  creviceStrength: 0.14,
+  environmentIntensity: 0.42,
+  roughness: 0.72,
+  specularF0: 0.04,
+  domeAngularRadius: 72,
+  denoiseStrength: 0.62,
+  aperture: 0,
+  palette: ['#171a1b', '#806244', '#d4a35d'],
+  palettePhase: 0.22,
   fovDegrees: 42,
   exposure: 0.4,
 };
@@ -61,6 +71,9 @@ const RADIANCE_SETTINGS = new Set<keyof RenderSettings>([
   'viewLightIntensity',
   'creviceStrength',
   'environmentIntensity',
+  'roughness',
+  'specularF0',
+  'domeAngularRadius',
   'palette',
   'palettePhase',
 ]);
@@ -130,7 +143,7 @@ export function getChangedSettingKeys(
 }
 
 export function settingInvalidation(key: keyof RenderSettings): InvalidationKind {
-  if (key === 'exposure') {
+  if (key === 'exposure' || key === 'denoiseStrength') {
     return 'presentation';
   }
 

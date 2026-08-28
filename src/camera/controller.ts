@@ -2,6 +2,7 @@ import {
   anchorCameraToCenterPick,
   applyLogDolly,
   cameraStatesEqual,
+  centerRayPoint,
   cloneCamera,
   DEFAULT_WHEEL_PIXELS_PER_OCTAVE,
   lookCamera,
@@ -16,6 +17,10 @@ import type {
   LogDollyBounds,
 } from './math';
 import type { CameraState } from '../state/types';
+import type {
+  CameraScaleGesture,
+  WheelScaleBehavior,
+} from './scale';
 
 export type CameraChangeKind =
   | 'orbit'
@@ -53,6 +58,18 @@ export interface CameraControllerOptions extends LogDollyBounds {
   onInteraction?: () => void;
   onFreezeChange?: (frozen: boolean) => void;
   onPointerLockChange?: (locked: boolean) => void;
+  /**
+   * When supplied, scale gestures are delegated to the V2 scene/explorer
+   * state and legacy orbit dolly is bypassed.
+   */
+  onScaleGesture?: (gesture: CameraScaleGesture) => void;
+  wheelScaleBehavior?: WheelScaleBehavior;
+  /** Optional collision/proximity hook applied to requested translations. */
+  constrainMovement?: (
+    previous: CameraState,
+    requested: CameraState,
+    context: CameraMovementConstraintContext,
+  ) => CameraState;
   orbitDegreesPerPixel?: number;
   lookDegreesPerPixel?: number;
   gamepadLookDegreesPerSecond?: number;
@@ -68,6 +85,12 @@ export interface CameraControllerOptions extends LogDollyBounds {
   getGamepads?: () => readonly (GamepadLike | null)[];
 }
 
+export interface CameraMovementConstraintContext {
+  readonly movement: CameraMovement;
+  readonly deltaSeconds: number;
+  readonly speedMultiplier: number;
+}
+
 type DragMode = 'orbit' | 'pan';
 
 const MOVEMENT_CODES = new Set([
@@ -77,6 +100,10 @@ const MOVEMENT_CODES = new Set([
   'KeyD',
   'KeyQ',
   'KeyE',
+  'ArrowUp',
+  'ArrowDown',
+  'ArrowLeft',
+  'ArrowRight',
   'ShiftLeft',
   'ShiftRight',
 ]);
@@ -118,8 +145,12 @@ export function isEditableTarget(target: EventTarget | null): boolean {
 
 export function cameraMovementFromKeys(keys: ReadonlySet<string>): CameraMovement {
   return {
-    right: Number(keys.has('KeyD')) - Number(keys.has('KeyA')),
-    forward: Number(keys.has('KeyW')) - Number(keys.has('KeyS')),
+    right:
+      Number(keys.has('KeyD') || keys.has('ArrowRight'))
+      - Number(keys.has('KeyA') || keys.has('ArrowLeft')),
+    forward:
+      Number(keys.has('KeyW') || keys.has('ArrowUp'))
+      - Number(keys.has('KeyS') || keys.has('ArrowDown')),
     up: Number(keys.has('KeyE')) - Number(keys.has('KeyQ')),
   };
 }
@@ -231,6 +262,8 @@ export class CameraController {
   private readonly onInteraction: () => void;
   private readonly onFreezeChange: (frozen: boolean) => void;
   private readonly onPointerLockChange: (locked: boolean) => void;
+  private readonly onScaleGesture: ((gesture: CameraScaleGesture) => void) | null;
+  private readonly constrainMovement: CameraControllerOptions['constrainMovement'];
   private readonly orbitDegreesPerPixel: number;
   private readonly lookDegreesPerPixel: number;
   private readonly gamepadLookDegreesPerSecond: number;
@@ -244,6 +277,7 @@ export class CameraController {
   private readonly enableGamepad: boolean;
   private readonly getGamepads: () => readonly (GamepadLike | null)[];
   private readonly dollyBounds: LogDollyBounds;
+  private wheelScaleBehavior: WheelScaleBehavior;
   private dragMode: DragMode | null = null;
   private pointerId: number | null = null;
   private previousPointerX = 0;
@@ -265,6 +299,9 @@ export class CameraController {
     this.onInteraction = options.onInteraction ?? (() => undefined);
     this.onFreezeChange = options.onFreezeChange ?? (() => undefined);
     this.onPointerLockChange = options.onPointerLockChange ?? (() => undefined);
+    this.onScaleGesture = options.onScaleGesture ?? null;
+    this.constrainMovement = options.constrainMovement;
+    this.wheelScaleBehavior = options.wheelScaleBehavior ?? 'shrink-explorer';
     this.orbitDegreesPerPixel = options.orbitDegreesPerPixel ?? 0.22;
     this.lookDegreesPerPixel = options.lookDegreesPerPixel ?? 0.12;
     this.gamepadLookDegreesPerSecond = options.gamepadLookDegreesPerSecond ?? 100;
@@ -300,6 +337,15 @@ export class CameraController {
 
   get isPointerLocked(): boolean {
     return typeof document !== 'undefined' && document.pointerLockElement === this.element;
+  }
+
+  get scaleBehavior(): WheelScaleBehavior {
+    return this.wheelScaleBehavior;
+  }
+
+  setWheelScaleBehavior(behavior: WheelScaleBehavior): void {
+    this.wheelScaleBehavior = behavior;
+    this.pendingCenterPick = null;
   }
 
   /** Updates the numerical dolly stop and clamps an already closer camera. */
@@ -435,6 +481,7 @@ export class CameraController {
     const keyboardMovement = cameraMovementFromKeys(this.pressedKeys);
     let next = this.camera;
     let kind: CameraChangeKind | null = null;
+    let scaleGestureEmitted = false;
 
     if (gamepadInput.lookX !== 0 || gamepadInput.lookY !== 0) {
       next = lookCamera(
@@ -448,12 +495,17 @@ export class CameraController {
     if (gamepadInput.dolly !== 0) {
       const deltaLog2 =
         gamepadInput.dolly * this.gamepadDollyOctavesPerSecond * duration;
-      if (deltaLog2 < 0 && this.pendingCenterPick !== null) {
-        next = anchorCameraToCenterPick(next, this.pendingCenterPick);
+      if (this.onScaleGesture !== null) {
+        this.emitScaleGesture(deltaLog2, 'gamepad');
+        scaleGestureEmitted = true;
+      } else {
+        if (deltaLog2 < 0 && this.pendingCenterPick !== null) {
+          next = anchorCameraToCenterPick(next, this.pendingCenterPick);
+        }
+        next = applyLogDolly(next, deltaLog2, this.dollyBounds);
+        kind = 'dolly';
       }
       this.pendingCenterPick = null;
-      next = applyLogDolly(next, deltaLog2, this.dollyBounds);
-      kind = 'dolly';
     }
 
     const movement: CameraMovement = {
@@ -468,16 +520,26 @@ export class CameraController {
         gamepadInput.boost ||
         this.pressedKeys.has('ShiftLeft') ||
         this.pressedKeys.has('ShiftRight');
-      next = translateCamera(
+      const speedMultiplier = boosted ? this.shiftSpeedMultiplier : 1;
+      const requested = translateCamera(
         next,
         movement,
         duration,
-        boosted ? this.shiftSpeedMultiplier : 1,
+        speedMultiplier,
       );
+      next = this.constrainMovement?.(
+        next,
+        requested,
+        { movement, deltaSeconds: duration, speedMultiplier },
+      ) ?? requested;
       kind = 'move';
     }
 
     if (kind === null || cameraStatesEqual(next, this.camera)) {
+      if (scaleGestureEmitted) {
+        this.onInteraction();
+        return true;
+      }
       return false;
     }
 
@@ -540,6 +602,24 @@ export class CameraController {
 
   private emitChange(kind: CameraChangeKind): void {
     this.onChange(cloneCamera(this.camera), kind);
+  }
+
+  private emitScaleGesture(deltaLog2: number, source: CameraScaleGesture['source']): void {
+    if (this.onScaleGesture === null) {
+      return;
+    }
+    const pick = this.pendingCenterPick;
+    const focus = pick === null
+      ? null
+      : pick.point === undefined
+        ? centerRayPoint(this.camera, pick.distance)
+        : [...pick.point] as CameraState['pivot'];
+    this.onScaleGesture({
+      behavior: this.wheelScaleBehavior,
+      deltaLog2,
+      focus,
+      source,
+    });
   }
 
   private readonly handlePointerDown = (event: PointerEvent): void => {
@@ -659,6 +739,14 @@ export class CameraController {
         )
       : event.deltaY * this.dollySensitivity;
     let next = this.camera;
+
+    if (this.onScaleGesture !== null) {
+      this.emitScaleGesture(deltaLog2, 'wheel');
+      this.pendingCenterPick = null;
+      this.onInteraction();
+      event.preventDefault();
+      return;
+    }
 
     if (deltaLog2 < 0 && this.pendingCenterPick !== null) {
       next = anchorCameraToCenterPick(next, this.pendingCenterPick);

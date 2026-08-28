@@ -21,6 +21,7 @@ function classicRequest(mode: RenderRequest['mode'] = 'converging'): RenderReque
   return {
     camera: PRESETS.classic.camera,
     settings: PRESETS.classic.settings,
+    scene: PRESETS.classic.scene,
     mode,
     seed: 7,
   };
@@ -91,7 +92,7 @@ describe('renderer uniform normalization and packing', () => {
       0.30000001192092896,
       4,
     ]);
-    expect(slot(uints, 11)).toEqual([36, 384, 2, 0]);
+    expect(slot(uints, 11)).toEqual([36, 384, 5, 0]);
     expect(slot(uints, 12)).toEqual([7, 1, 4, 0]);
   });
 
@@ -124,7 +125,7 @@ describe('renderer uniform normalization and packing', () => {
       hitEpsilon: 1e-12,
       marchSafety: 1,
       maxSteps: 512,
-      maxBounces: 3,
+      maxBounces: 8,
       viewLightIntensity: 10,
       creviceStrength: 0.5,
       environmentIntensity: 0,

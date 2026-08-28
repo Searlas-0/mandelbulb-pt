@@ -10,6 +10,7 @@ import type {
   PresetDefinition,
   PresetId,
   RenderSettings,
+  SceneState,
   Telemetry,
 } from '../state';
 import {
@@ -45,6 +46,9 @@ interface TelemetryElements {
   pixelFootprint: HTMLElement;
   magnification: HTMLElement;
   samples: HTMLElement;
+  scene: HTMLElement;
+  scale: HTMLElement;
+  pathHigh: HTMLElement;
 }
 
 interface AnimationStudioElements {
@@ -170,7 +174,7 @@ function createPaletteControls(colorInputs: HTMLInputElement[]): HTMLElement {
   );
 
   const inputs = element('div', 'palette-control__inputs');
-  const names = ['Shadow', 'Midtone', 'Highlight'] as const;
+  const names = ['Base mineral', 'Orbit vein', 'Accent mineral'] as const;
   names.forEach((name, index) => {
     const id = `setting-palette-${index}`;
     const wrapper = element('label', 'palette-control__stop');
@@ -646,6 +650,46 @@ export function createExhibitUI(options: CreateExhibitUIOptions): ExhibitUI {
   });
   presetSection.append(presetHeading, presetHint, presetList);
 
+  const sceneSection = element('section', 'scene-mode');
+  sceneSection.setAttribute('aria-labelledby', 'scene-mode-heading');
+  const sceneHeading = element('h3', 'control-panel__section-title', 'Explorer model');
+  sceneHeading.id = 'scene-mode-heading';
+  const sceneHint = element(
+    'p',
+    'control-panel__section-summary',
+    'Choose the implicit surface and whether the wheel changes explorer scale or magnifies the fractal chart about its focus.',
+  );
+  const sceneGrid = element('div', 'scene-mode__grid');
+  const sceneKind = element('select', 'scene-mode__select') as HTMLSelectElement;
+  sceneKind.id = 'scene-kind';
+  sceneKind.append(
+    option('mandelbulb', 'Mandelbulb'),
+    option('mandelbrot-landscape', 'Mandelbrot landscape'),
+  );
+  const sceneKindLabel = element('label', 'scene-mode__field');
+  sceneKindLabel.htmlFor = sceneKind.id;
+  sceneKindLabel.append(element('span', 'control__label', 'Implicit scene'), sceneKind);
+  const wheelBehavior = element('select', 'scene-mode__select') as HTMLSelectElement;
+  wheelBehavior.id = 'wheel-behavior';
+  wheelBehavior.append(
+    option('shrink-explorer', 'Shrink explorer'),
+    option('magnify-focus', 'Magnify about focus'),
+  );
+  const wheelLabel = element('label', 'scene-mode__field');
+  wheelLabel.htmlFor = wheelBehavior.id;
+  wheelLabel.append(element('span', 'control__label', 'Wheel behavior'), wheelBehavior);
+  const lightingMode = element('select', 'scene-mode__select') as HTMLSelectElement;
+  lightingMode.id = 'lighting-mode';
+  lightingMode.append(
+    option('geological-studio', 'Geological studio'),
+    option('cave-headlamp', 'Cave headlamp'),
+  );
+  const lightingLabel = element('label', 'scene-mode__field');
+  lightingLabel.htmlFor = lightingMode.id;
+  lightingLabel.append(element('span', 'control__label', 'Lighting rig'), lightingMode);
+  sceneGrid.append(sceneKindLabel, wheelLabel, lightingLabel);
+  sceneSection.append(sceneHeading, sceneHint, sceneGrid);
+
   const form = element('form', 'settings-form') as HTMLFormElement;
   form.noValidate = true;
   CONTROL_SECTIONS.forEach((section) => {
@@ -678,8 +722,61 @@ export function createExhibitUI(options: CreateExhibitUIOptions): ExhibitUI {
   advanced.append(advancedBody);
   form.append(advanced);
 
+  const lab = element('details', 'lab-drawer') as HTMLDetailsElement;
+  lab.append(element('summary', 'lab-drawer__summary', 'Render Lab'));
+  const labBody = element('div', 'lab-drawer__body');
+  labBody.append(
+    element(
+      'p',
+      'control-section__summary',
+      'Inspect untouched accumulation and mathematical AOVs. Shift-click the viewport to inspect one ray path.',
+    ),
+  );
+  const labView = element('select', 'scene-mode__select') as HTMLSelectElement;
+  labView.id = 'lab-view';
+  const labViews: readonly [SceneState['labView'], string][] = [
+    ['beauty', 'Clean beauty'],
+    ['raw', 'Raw accumulation'],
+    ['albedo', 'Orbit pigment / albedo'],
+    ['normal', 'Surface normal'],
+    ['depth', 'Camera depth'],
+    ['distance', 'Distance estimate'],
+    ['iterations', 'Escape iterations'],
+    ['classification', 'Orbit classification'],
+    ['march-steps', 'March steps'],
+    ['direct', 'Direct transport'],
+    ['diffuse', 'Diffuse transport'],
+    ['specular', 'Specular transport'],
+    ['variance', 'Path variance'],
+    ['precision', 'Precision tier'],
+  ];
+  labViews.forEach(([value, label]) => labView.append(option(value, label)));
+  const labViewLabel = element('label', 'scene-mode__field');
+  labViewLabel.htmlFor = labView.id;
+  labViewLabel.append(element('span', 'control__label', 'Displayed buffer'), labView);
+  const denoiserLabel = element('label', 'scene-mode__check');
+  const denoiser = element('input') as HTMLInputElement;
+  denoiser.type = 'checkbox';
+  denoiser.checked = true;
+  denoiserLabel.append(denoiser, element('span', undefined, 'Edge-aware clean view'));
+  const guide = element('select', 'scene-mode__select') as HTMLSelectElement;
+  guide.id = 'composition-guide';
+  guide.append(
+    option('none', 'No guide'),
+    option('center', 'Center cross'),
+    option('thirds', 'Rule of thirds'),
+    option('golden-ratio', 'Golden ratio'),
+  );
+  const guideLabel = element('label', 'scene-mode__field');
+  guideLabel.htmlFor = guide.id;
+  guideLabel.append(element('span', 'control__label', 'Composition guide'), guide);
+  const pixelInspection = element('pre', 'lab-drawer__inspection', 'No pixel selected.');
+  labBody.append(labViewLabel, denoiserLabel, guideLabel, pixelInspection);
+  lab.append(labBody);
+  form.append(lab);
+
   const animationStudio = createAnimationStudio();
-  panelScroll.append(presetSection, form, animationStudio.container);
+  panelScroll.append(presetSection, sceneSection, form, animationStudio.container);
 
   const panelFooter = element('footer', 'control-panel__footer');
   const resetPresetButton = button('button button--quiet control-panel__reset-preset', 'Reset preset');
@@ -709,10 +806,16 @@ export function createExhibitUI(options: CreateExhibitUIOptions): ExhibitUI {
     pixelFootprint: addLabeledValue(telemetryList, 'Pixel footprint', 'telemetry__pixel-footprint'),
     magnification: addLabeledValue(telemetryList, 'Magnification', 'telemetry__magnification'),
     samples: addLabeledValue(telemetryList, 'Samples', 'telemetry__samples'),
+    scene: addLabeledValue(telemetryList, 'Scene', 'telemetry__scene'),
+    scale: addLabeledValue(telemetryList, 'Explorer scale', 'telemetry__scale'),
+    pathHigh: addLabeledValue(telemetryList, 'Counter high', 'telemetry__path-high', true),
   };
   telemetry.append(telemetryHeader, telemetryList);
 
   const cameraHelp = createCameraHelp();
+  const compositionOverlay = element('div', 'composition-guide');
+  compositionOverlay.dataset.guide = 'none';
+  compositionOverlay.setAttribute('aria-hidden', 'true');
   const overlay = createOverlay();
   const liveRegion = element('div', 'visually-hidden');
   liveRegion.setAttribute('role', 'status');
@@ -724,6 +827,7 @@ export function createExhibitUI(options: CreateExhibitUIOptions): ExhibitUI {
     topbar,
     telemetry,
     cameraHelp,
+    compositionOverlay,
     backdrop,
     panel,
     overlay.container,
@@ -771,6 +875,14 @@ export function createExhibitUI(options: CreateExhibitUIOptions): ExhibitUI {
       }
     });
 
+    sceneKind.value = state.scene.kind;
+    wheelBehavior.value = state.scene.wheelBehavior;
+    lightingMode.value = state.scene.lightingMode;
+    labView.value = state.scene.labView;
+    denoiser.checked = state.scene.denoiserEnabled;
+    guide.value = state.scene.compositionGuide;
+    compositionOverlay.dataset.guide = state.scene.compositionGuide;
+
     presetButtons.forEach((card, presetId) => {
       const active = state.activePreset === presetId;
       card.setAttribute('aria-pressed', String(active));
@@ -793,6 +905,9 @@ export function createExhibitUI(options: CreateExhibitUIOptions): ExhibitUI {
       setText(telemetryElements.pixelFootprint, '\u2014');
       setText(telemetryElements.magnification, '\u2014');
       setText(telemetryElements.samples, '0');
+      setText(telemetryElements.scene, '\u2014');
+      setText(telemetryElements.scale, '\u2014');
+      setText(telemetryElements.pathHigh, '0');
       return;
     }
 
@@ -816,6 +931,16 @@ export function createExhibitUI(options: CreateExhibitUIOptions): ExhibitUI {
     setText(telemetryElements.pixelFootprint, formatWorldScale(value.pixelWorldSize));
     setText(telemetryElements.magnification, formatMagnification(value.magnification));
     setText(telemetryElements.samples, value.minimumSamples.toLocaleString());
+    setText(
+      telemetryElements.scene,
+      value.sceneKind === 'mandelbulb' ? 'Mandelbulb' : 'Mandelbrot landscape',
+    );
+    setText(telemetryElements.scale, `2^${value.explorerOctaves.toFixed(2)}`);
+    setText(telemetryElements.pathHigh, value.pathCountHigh.toLocaleString());
+  }
+
+  function setPixelInspection(text: string | null): void {
+    setText(pixelInspection, text ?? 'No pixel selected.');
   }
 
   function updateShotAmount(resetValue: boolean): void {
@@ -863,6 +988,7 @@ export function createExhibitUI(options: CreateExhibitUIOptions): ExhibitUI {
     animationStudio.record.disabled =
       !callbacks.onStartRecording
       || recordingState.status === 'recording'
+      || recordingState.status === 'settling'
       || recordActionPending
       || rendering;
     animationStudio.stop.disabled =
@@ -900,14 +1026,17 @@ export function createExhibitUI(options: CreateExhibitUIOptions): ExhibitUI {
     animationStudio.recordingStatus.dataset.state = state.status;
     animationStudio.recordedOption.disabled = state.status !== 'ready';
 
-    if (state.status === 'recording') {
+    if (state.status === 'recording' || state.status === 'settling') {
       const seconds = state.durationSeconds !== undefined
         ? ` · ${state.durationSeconds.toFixed(1)} s`
         : '';
       const keyframes = state.keyframeCount !== undefined
         ? ` · ${state.keyframeCount.toLocaleString()} points`
         : '';
-      setText(animationStudio.recordingStatus, `Recording${seconds}${keyframes}`);
+      setText(
+        animationStudio.recordingStatus,
+        `${state.status === 'settling' ? 'Settling cinematic move' : 'Cinematic controls active'}${seconds}${keyframes}`,
+      );
     } else if (state.status === 'ready') {
       const seconds = state.durationSeconds !== undefined
         ? `${state.durationSeconds.toFixed(1)} s`
@@ -1064,6 +1193,61 @@ export function createExhibitUI(options: CreateExhibitUIOptions): ExhibitUI {
     );
     bindInteraction(input);
   });
+
+  sceneKind.addEventListener(
+    'change',
+    () => callbacks.onScenePatch?.({ kind: sceneKind.value as SceneState['kind'] }),
+    listenerOptions,
+  );
+  wheelBehavior.addEventListener(
+    'change',
+    () => callbacks.onScenePatch?.({
+      wheelBehavior: wheelBehavior.value as SceneState['wheelBehavior'],
+    }),
+    listenerOptions,
+  );
+  lightingMode.addEventListener(
+    'change',
+    () => callbacks.onScenePatch?.({
+      lightingMode: lightingMode.value as SceneState['lightingMode'],
+    }),
+    listenerOptions,
+  );
+  labView.addEventListener(
+    'change',
+    () => callbacks.onScenePatch?.({ labView: labView.value as SceneState['labView'] }),
+    listenerOptions,
+  );
+  denoiser.addEventListener(
+    'change',
+    () => callbacks.onScenePatch?.({ denoiserEnabled: denoiser.checked }),
+    listenerOptions,
+  );
+  guide.addEventListener(
+    'change',
+    () => callbacks.onScenePatch?.({
+      compositionGuide: guide.value as SceneState['compositionGuide'],
+    }),
+    listenerOptions,
+  );
+  canvas.addEventListener(
+    'pointerdown',
+    (event) => {
+      if (!event.shiftKey || !lab.open || !callbacks.onInspectPixel) {
+        return;
+      }
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      const bounds = canvas.getBoundingClientRect();
+      const x = (event.clientX - bounds.left) / Math.max(bounds.width, 1);
+      const y = (event.clientY - bounds.top) / Math.max(bounds.height, 1);
+      setPixelInspection('Tracing selected pixel\u2026');
+      void Promise.resolve(callbacks.onInspectPixel(x, y)).catch((error: unknown) => {
+        setPixelInspection(error instanceof Error ? error.message : 'Pixel inspection failed.');
+      });
+    },
+    { ...listenerOptions, capture: true },
+  );
 
   presetButtons.forEach((card) => {
     card.addEventListener(
@@ -1308,6 +1492,7 @@ export function createExhibitUI(options: CreateExhibitUIOptions): ExhibitUI {
     setRecordingState,
     setAnimationProgress,
     setAnimationVideo,
+    setPixelInspection,
     setPanelOpen,
     announce,
     destroy(): void {

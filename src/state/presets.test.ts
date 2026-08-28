@@ -10,8 +10,8 @@ describe('presets', () => {
       power: 8,
       maxIterations: 36,
       bailout: 4,
-      palettePhase: 0.25,
-      maxBounces: 2,
+      palettePhase: 0.22,
+      maxBounces: 5,
     });
     expect(PRESETS.ember.settings).toMatchObject({
       power: 6,
@@ -22,7 +22,7 @@ describe('presets', () => {
       power: 10,
       maxIterations: 48,
       bailout: 6,
-      maxBounces: 3,
+      maxBounces: 6,
     });
   });
 
@@ -49,7 +49,7 @@ describe('presets', () => {
     state.settings.palette[0] = '#ffffff';
     state.camera.pivot[0] = 999;
 
-    expect(PRESETS.classic.settings.palette[0]).toBe('#07131e');
+    expect(PRESETS.classic.settings.palette[0]).toBe('#171a1b');
     expect(PRESETS.classic.camera.pivot[0]).not.toBe(999);
   });
 

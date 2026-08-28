@@ -71,7 +71,7 @@ describe('CameraPathV1', () => {
     expect(frames[30]?.cut).toBe(true);
   });
 
-  it('enforces the 30 second path bound and fixed-rate frame count', () => {
+  it('enforces the 60 second path bound and fixed-rate frame count', () => {
     const maximum = createCameraPathV1(
       [{ timeSeconds: 0, camera: START_CAMERA }],
       MAX_CAMERA_PATH_DURATION_SECONDS,
@@ -80,7 +80,7 @@ describe('CameraPathV1', () => {
       MAX_CAMERA_PATH_DURATION_SECONDS * CAMERA_PATH_FRAME_RATE,
     );
 
-    expect(() => new CameraPathRecorder(START_CAMERA).record(30.001, START_CAMERA)).toThrow(
+    expect(() => new CameraPathRecorder(START_CAMERA).record(60.001, START_CAMERA)).toThrow(
       CameraPathValidationError,
     );
   });

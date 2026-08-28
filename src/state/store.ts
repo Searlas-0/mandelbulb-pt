@@ -11,14 +11,16 @@ import {
   settingsEqual,
 } from './settings';
 import type { InvalidationKind } from './settings';
+import { cloneScene, sanitizeScene, sceneStatesEqual } from './scene';
 import type {
   ApplicationState,
   CameraState,
   PresetId,
   RenderSettings,
+  SceneState,
 } from './types';
 
-export type ApplicationStateChangeSource = 'settings' | 'camera' | 'preset';
+export type ApplicationStateChangeSource = 'settings' | 'camera' | 'scene' | 'preset';
 
 export interface ApplicationStateChange {
   state: ApplicationState;
@@ -58,6 +60,7 @@ export class ApplicationStateStore {
     this.current = {
       settings: nextSettings,
       camera: cloneCamera(this.current.camera),
+      scene: cloneScene(this.current.scene),
       activePreset: null,
     };
     this.emit(previous, 'settings', invalidation);
@@ -75,10 +78,46 @@ export class ApplicationStateStore {
     this.current = {
       settings: cloneSettings(this.current.settings),
       camera: nextCamera,
+      scene: cloneScene(this.current.scene),
       activePreset: null,
     };
     this.emit(previous, 'camera', 'geometry');
     return true;
+  }
+
+  patchScene(patch: Partial<SceneState>): InvalidationKind {
+    const nextScene = sanitizeScene({
+      ...this.current.scene,
+      ...patch,
+      landscape: patch.landscape
+        ? { ...this.current.scene.landscape, ...patch.landscape }
+        : this.current.scene.landscape,
+    }, this.current.scene);
+    if (sceneStatesEqual(this.current.scene, nextScene)) {
+      return 'none';
+    }
+    const previous = cloneApplicationState(this.current);
+    const presentationOnly =
+      this.current.scene.labView !== nextScene.labView
+      || this.current.scene.denoiserEnabled !== nextScene.denoiserEnabled
+      || this.current.scene.compositionGuide !== nextScene.compositionGuide;
+    const structuralChange =
+      this.current.scene.kind !== nextScene.kind
+      || JSON.stringify(this.current.scene.focusScale) !== JSON.stringify(nextScene.focusScale)
+      || JSON.stringify(this.current.scene.landscape) !== JSON.stringify(nextScene.landscape);
+    const invalidation: InvalidationKind = structuralChange
+      ? 'geometry'
+      : presentationOnly
+        ? 'presentation'
+        : 'radiance';
+    this.current = {
+      settings: cloneSettings(this.current.settings),
+      camera: cloneCamera(this.current.camera),
+      scene: nextScene,
+      activePreset: null,
+    };
+    this.emit(previous, 'scene', invalidation);
+    return invalidation;
   }
 
   selectPreset(presetId: PresetId): void {

@@ -1,8 +1,14 @@
 import { getCameraPose } from '../camera/math';
 import { computePrecisionPolicy, splitVec3, type PrecisionPolicy } from './precision';
+import {
+  binaryScaleApproximate,
+  binaryScaleLog2,
+  binaryScaleMantissa,
+} from '../state/scene';
+import type { DyadicJSON, LabView } from '../state/types';
 import type { RenderRequest, Vec3 } from './types';
 
-export const TRACE_UNIFORM_SIZE = 13 * 16;
+export const TRACE_UNIFORM_SIZE = 19 * 16;
 // `PresentUniforms` contains an f32 followed by a vec3f. WGSL aligns the vec3
 // to 16 bytes, so the complete structure occupies two 16-byte slots.
 export const PRESENT_UNIFORM_SIZE = 32;
@@ -31,6 +37,11 @@ export interface NormalizedTraceSettings {
   readonly viewLightIntensity: number;
   readonly creviceStrength: number;
   readonly environmentIntensity: number;
+  readonly roughness: number;
+  readonly specularF0: number;
+  readonly domeAngularRadius: number;
+  readonly denoiseStrength: number;
+  readonly aperture: number;
   readonly palettePhase: number;
   readonly fovDegrees: number;
   readonly exposure: number;
@@ -60,10 +71,15 @@ export function normalizeTraceSettings(request: RenderRequest): NormalizedTraceS
     hitEpsilon: clamp(settings.hitEpsilon, 1e-12, 0.01),
     marchSafety: clamp(settings.marchSafety, 0.5, 1),
     maxSteps: Math.round(clamp(settings.maxSteps, 32, 512)),
-    maxBounces: Math.round(clamp(settings.maxBounces, 1, 3)),
+    maxBounces: Math.round(clamp(settings.maxBounces, 1, 8)),
     viewLightIntensity: clamp(settings.viewLightIntensity, 0, 10),
     creviceStrength: clamp(settings.creviceStrength, 0, 0.5),
     environmentIntensity: clamp(settings.environmentIntensity, 0, 10),
+    roughness: clamp(settings.roughness, 0.08, 1),
+    specularF0: clamp(settings.specularF0, 0, 0.16),
+    domeAngularRadius: clamp(settings.domeAngularRadius, 15, 89),
+    denoiseStrength: clamp(settings.denoiseStrength, 0, 1),
+    aperture: clamp(settings.aperture, 0, 0.08),
     palettePhase: clamp(settings.palettePhase, 0, 1),
     fovDegrees: clamp(settings.fovDegrees, 15, 100),
     exposure: clamp(settings.exposure, 0.05, 16),
@@ -76,10 +92,14 @@ export function resolveTraceConfiguration(
 ): ResolvedTraceConfiguration {
   const normalized = normalizeTraceSettings(request);
   const pose = getCameraPose(request.camera);
+  const geometricDistance = pose.distance * Math.max(
+    2 ** -120,
+    Math.min(2 ** 120, binaryScaleApproximate(request.scene.focusScale)),
+  );
   const fullHeight = Math.max(1, context.fullHeight ?? context.height);
   const precision = computePrecisionPolicy({
     pivot: request.camera.pivot,
-    distance: pose.distance,
+    distance: geometricDistance,
     fovDegrees: normalized.fovDegrees,
     renderHeight: fullHeight,
     deepAvailable: context.deepAvailable ?? false,
@@ -120,10 +140,15 @@ export function createTraceUniformData(
   const sampleLow = context.sampleIndex >>> 0;
   const sampleHigh = Math.floor(context.sampleIndex / 0x1_0000_0000) >>> 0;
   const deep = precision.tier === 'deep' || precision.tier === 'limit';
+  const focusScaleLog2 = binaryScaleLog2(request.scene.focusScale);
+  const focusScaleApproximate = binaryScaleApproximate(request.scene.focusScale);
+  const sceneScale = Math.max(2 ** -120, Math.min(2 ** 120, focusScaleApproximate));
+  const worldScale = pose.distance * sceneScale;
+  const landscape = request.scene.landscape;
 
   writeUvec4(uints, 0, context.width, context.height, sampleLow, context.phase);
   writeUvec4(uints, 1, fullWidth, fullHeight, context.tileX ?? 0, context.tileY ?? 0);
-  writeVec4(floats, 2, ...splitPivot.high, pose.distance);
+  writeVec4(floats, 2, ...splitPivot.high, worldScale);
   writeVec4(
     floats,
     3,
@@ -160,6 +185,47 @@ export function createTraceUniformData(
     Math.round(clamp(context.offlineBatch ?? 1, 1, 4)),
     deep ? 1 : 0,
   );
+  writeVec4(
+    floats,
+    13,
+    normalized.roughness,
+    normalized.specularF0,
+    normalized.domeAngularRadius * (Math.PI / 180),
+    normalized.denoiseStrength,
+  );
+  writeUvec4(
+    uints,
+    14,
+    request.scene.kind === 'mandelbrot-landscape' ? 1 : 0,
+    LAB_VIEW_CODES[request.scene.labView],
+    request.scene.lightingMode === 'cave-headlamp' ? 1 : 0,
+    request.scene.denoiserEnabled ? 1 : 0,
+  );
+  writeVec4(
+    floats,
+    15,
+    binaryScaleMantissa(request.scene.focusScale),
+    request.scene.focusScale.octave,
+    binaryScaleLog2(request.scene.explorerScale),
+    normalized.aperture,
+  );
+  writeVec4(
+    floats,
+    16,
+    dyadicToNumber(landscape.focusReal),
+    dyadicToNumber(landscape.focusImaginary),
+    landscape.qNear,
+    landscape.qFar,
+  );
+  writeVec4(
+    floats,
+    17,
+    landscape.heightAmplitude,
+    binaryScaleMantissa(landscape.coordinateScale),
+    landscape.coordinateScale.octave,
+    focusScaleLog2,
+  );
+  writeVec4(floats, 18, ...landscape.focusWorld, 0);
 
   return buffer;
 }
@@ -181,6 +247,10 @@ export function createGeometrySignature(request: RenderRequest): string {
     normalized.marchSafety,
     normalized.maxSteps,
     normalized.fovDegrees,
+    request.scene.kind,
+    request.scene.focusScale,
+    request.scene.landscape,
+    normalized.aperture,
   ]);
 }
 
@@ -191,10 +261,45 @@ export function createRadianceSignature(request: RenderRequest): string {
     normalized.viewLightIntensity,
     normalized.creviceStrength,
     normalized.environmentIntensity,
+    normalized.roughness,
+    normalized.specularF0,
+    normalized.domeAngularRadius,
+    normalized.denoiseStrength,
     request.settings.palette,
     normalized.palettePhase,
     request.seed ?? 0x6d2b79f5,
+    request.scene.lightingMode,
+    request.scene.labView,
+    request.scene.denoiserEnabled,
   ]);
+}
+
+const LAB_VIEW_CODES: Readonly<Record<LabView, number>> = {
+  beauty: 0,
+  raw: 1,
+  albedo: 2,
+  normal: 3,
+  depth: 4,
+  distance: 5,
+  iterations: 6,
+  classification: 7,
+  'march-steps': 8,
+  direct: 9,
+  diffuse: 10,
+  specular: 11,
+  variance: 12,
+  precision: 13,
+};
+
+export function dyadicToNumber(value: DyadicJSON): number {
+  try {
+    const coefficient = BigInt(value.coefficient);
+    const asNumber = Number(coefficient);
+    const scaled = asNumber * 2 ** Math.max(-1_074, Math.min(1_023, value.exponent2));
+    return Number.isFinite(scaled) ? scaled : 0;
+  } catch {
+    return 0;
+  }
 }
 
 export function createTraceSignature(request: RenderRequest): string {

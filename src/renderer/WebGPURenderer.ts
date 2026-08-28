@@ -23,6 +23,7 @@ import {
   type RendererOptions,
   type RendererTelemetry,
   type RenderRequest,
+  type PixelInspection,
   type SurfacePick,
   type TiledFrameOptions,
 } from './types';
@@ -34,6 +35,7 @@ interface PipelineSet {
   readonly flight: GPUComputePipeline;
   readonly geometry: GPUComputePipeline;
   readonly shadeCached: GPUComputePipeline;
+  readonly denoise: GPUComputePipeline;
   readonly clear: GPUComputePipeline;
   readonly precisionTest: GPUComputePipeline;
   readonly present: GPURenderPipeline;
@@ -42,6 +44,8 @@ interface PipelineSet {
 interface ResourceSet {
   readonly history: GPUBuffer;
   readonly geometry: GPUBuffer;
+  readonly moments: GPUBuffer;
+  readonly transportAov: GPUBuffer;
   readonly display: GPUTexture;
   readonly displayView: GPUTextureView;
   readonly traceUniform: GPUBuffer;
@@ -51,6 +55,7 @@ interface ResourceSet {
   readonly flightBindGroup: GPUBindGroup;
   readonly geometryBindGroup: GPUBindGroup;
   readonly shadeCachedBindGroup: GPUBindGroup;
+  readonly denoiseBindGroup: GPUBindGroup;
   readonly clearBindGroup: GPUBindGroup;
   readonly presentBindGroup: GPUBindGroup;
 }
@@ -58,6 +63,7 @@ interface ResourceSet {
 const WORKGROUP_SIZE = 8;
 const PHASE_GRID_SIZE = 2;
 const RECORD_BYTES_PER_PIXEL = 4 * Float32Array.BYTES_PER_ELEMENT;
+const GEOMETRY_RECORDS_PER_PIXEL = 2;
 const DEFAULT_TILE_SIZE = 512;
 const OFFLINE_SAMPLE_BATCH = 4;
 
@@ -151,6 +157,9 @@ export class WebGPURenderer {
       pixelWorldSize: this.lastPrecision.pixelWorldSize,
       magnification: this.lastPrecision.magnification,
       deepPrecisionAvailable: this.deepPrecisionAvailable,
+      sceneKind: this.lastRequest?.scene.kind ?? 'mandelbulb',
+      labView: this.lastRequest?.scene.labView ?? 'beauty',
+      pathCountHigh: Math.floor(this.samples / 0x1_0000_0000),
     };
   }
 
@@ -274,7 +283,9 @@ export class WebGPURenderer {
     const resources = this.requireResources();
     const x = Math.floor(this.width / 2);
     const y = Math.floor(this.height / 2);
-    const offset = (y * this.width + x) * RECORD_BYTES_PER_PIXEL;
+    const offset = (y * this.width + x)
+      * RECORD_BYTES_PER_PIXEL
+      * GEOMETRY_RECORDS_PER_PIXEL;
     const readback = device.createBuffer({
       label: 'Center surface pick readback',
       size: RECORD_BYTES_PER_PIXEL,
@@ -295,6 +306,64 @@ export class WebGPURenderer {
       return {
         distance: (record[0] ?? 0) * getCameraPose(this.lastRequest.camera).distance,
         normal,
+      };
+    } finally {
+      if (readback.mapState === 'mapped') {
+        readback.unmap();
+      }
+      readback.destroy();
+    }
+  }
+
+  /** Read guide, raw accumulation, variance and transport data for one viewport pixel. */
+  public async inspectPixel(normalizedX: number, normalizedY: number): Promise<PixelInspection> {
+    this.requireReady();
+    while (this.activeWork) {
+      await this.activeWork;
+    }
+    if (!this.lastRequest) {
+      throw new Error('Render a frame before inspecting a path.');
+    }
+    const device = this.requireDevice();
+    const resources = this.requireResources();
+    const x = Math.min(this.width - 1, Math.max(0, Math.floor(normalizedX * this.width)));
+    const y = Math.min(this.height - 1, Math.max(0, Math.floor(normalizedY * this.height)));
+    const index = y * this.width + x;
+    const scalarOffset = index * RECORD_BYTES_PER_PIXEL;
+    const geometryOffset = scalarOffset * GEOMETRY_RECORDS_PER_PIXEL;
+    const readback = device.createBuffer({
+      label: 'Render Lab pixel readback',
+      size: 80,
+      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+    });
+    try {
+      const encoder = device.createCommandEncoder({ label: 'Read Render Lab pixel' });
+      encoder.copyBufferToBuffer(resources.geometry, geometryOffset, readback, 0, 32);
+      encoder.copyBufferToBuffer(resources.history, scalarOffset, readback, 32, 16);
+      encoder.copyBufferToBuffer(resources.moments, scalarOffset, readback, 48, 16);
+      encoder.copyBufferToBuffer(resources.transportAov, scalarOffset, readback, 64, 16);
+      device.queue.submit([encoder.finish()]);
+      await readback.mapAsync(GPUMapMode.READ);
+      const values = new Float32Array(readback.getMappedRange().slice(0));
+      const packedNormal = new Uint32Array(values.buffer)[3] ?? 0;
+      const hit = (values[0] ?? -1) >= 0;
+      const pose = getCameraPose(this.lastRequest.camera);
+      return {
+        pixel: [x, y],
+        hit,
+        distance: hit ? (values[0] ?? 0) * pose.distance : -1,
+        normal: hit ? decodeOctahedral(packedNormal) : [0, 0, 0],
+        distanceEstimate: values[4] ?? 0,
+        classification: values[5] ?? 0,
+        marchSteps: values[6] ?? 0,
+        orbitIterations: values[2] ?? 0,
+        rawRadiance: [values[8] ?? 0, values[9] ?? 0, values[10] ?? 0],
+        samples: values[11] ?? 0,
+        variance: values[19] ?? values[14] ?? 0,
+        direct: values[16] ?? 0,
+        diffuse: values[17] ?? 0,
+        specular: values[18] ?? 0,
+        maxBounces: this.lastRequest.settings.maxBounces,
       };
     } finally {
       if (readback.mapState === 'mapped') {
@@ -465,12 +534,22 @@ export class WebGPURenderer {
     const pipelines = this.requirePipelines();
     const byteSize = width * height * RECORD_BYTES_PER_PIXEL;
     const history = device.createBuffer({
-      label: 'RGBA32F indirect running mean',
+      label: 'RGBA32F path running mean',
       size: byteSize,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
     });
     const geometry = device.createBuffer({
       label: 'Packed visible-surface G-buffer',
+      size: byteSize * GEOMETRY_RECORDS_PER_PIXEL,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+    });
+    const moments = device.createBuffer({
+      label: 'Path luminance moments',
+      size: byteSize,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+    });
+    const transportAov = device.createBuffer({
+      label: 'Direct diffuse specular AOVs',
       size: byteSize,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
     });
@@ -496,11 +575,8 @@ export class WebGPURenderer {
       { binding: 1, resource: { buffer: history } },
       { binding: 2, resource: { buffer: geometry } },
       { binding: 3, resource: displayView },
-    ];
-    const geometryEntries: readonly GPUBindGroupEntry[] = [
-      { binding: 0, resource: { buffer: traceUniform } },
-      { binding: 2, resource: { buffer: geometry } },
-      { binding: 3, resource: displayView },
+      { binding: 5, resource: { buffer: moments } },
+      { binding: 6, resource: { buffer: transportAov } },
     ];
     const displayEntries: readonly GPUBindGroupEntry[] = [
       { binding: 0, resource: { buffer: traceUniform } },
@@ -510,6 +586,8 @@ export class WebGPURenderer {
     return {
       history,
       geometry,
+      moments,
+      transportAov,
       display,
       displayView,
       traceUniform,
@@ -527,17 +605,22 @@ export class WebGPURenderer {
       flightBindGroup: device.createBindGroup({
         label: 'Flight preview bindings',
         layout: pipelines.flight.getBindGroupLayout(0),
-        entries: displayEntries,
+        entries: fullEntries,
       }),
       geometryBindGroup: device.createBindGroup({
         label: 'Primary G-buffer bindings',
         layout: pipelines.geometry.getBindGroupLayout(0),
-        entries: geometryEntries,
+        entries: fullEntries,
       }),
       shadeCachedBindGroup: device.createBindGroup({
         label: 'Cached surface shading bindings',
         layout: pipelines.shadeCached.getBindGroupLayout(0),
-        entries: geometryEntries,
+        entries: fullEntries,
+      }),
+      denoiseBindGroup: device.createBindGroup({
+        label: 'Edge-aware denoise bindings',
+        layout: pipelines.denoise.getBindGroupLayout(0),
+        entries: fullEntries,
       }),
       clearBindGroup: device.createBindGroup({
         label: 'Display clear bindings',
@@ -601,6 +684,8 @@ export class WebGPURenderer {
     const encoder = device.createCommandEncoder({ label: 'Mandelbulb frame' });
     if (this.needsHistoryClear) {
       encoder.clearBuffer(resources.history);
+      encoder.clearBuffer(resources.moments);
+      encoder.clearBuffer(resources.transportAov);
       this.needsHistoryClear = false;
     }
     if (this.needsDisplayClear) {
@@ -661,6 +746,17 @@ export class WebGPURenderer {
       completedProgressivePhase = true;
     }
 
+    if (completedProgressivePhase) {
+      const denoise = encoder.beginComputePass({ label: 'Clean view and Lab presentation' });
+      denoise.setPipeline(pipelines.denoise);
+      denoise.setBindGroup(0, resources.denoiseBindGroup);
+      denoise.dispatchWorkgroups(
+        divideRoundUp(this.width, WORKGROUP_SIZE),
+        divideRoundUp(this.height, WORKGROUP_SIZE),
+      );
+      denoise.end();
+    }
+
     const canvasView = context.getCurrentTexture().createView();
     const present = encoder.beginRenderPass({
       label: 'ACES presentation',
@@ -678,8 +774,11 @@ export class WebGPURenderer {
 
     const startedAt = now();
     device.queue.submit([encoder.finish()]);
-    await device.queue.onSubmittedWorkDone();
-    this.latencyMs = now() - startedAt;
+    void device.queue.onSubmittedWorkDone()
+      .then(() => {
+        this.latencyMs = now() - startedAt;
+      })
+      .catch(() => undefined);
     this.lastExposure = resolved.normalized.exposure;
 
     if (submissionGeneration === this.generation) {
@@ -755,6 +854,8 @@ export class WebGPURenderer {
         );
         const geometryEncoder = device.createCommandEncoder({ label: `Offline tile ${tileIndex + 1} geometry` });
         geometryEncoder.clearBuffer(resources.history);
+        geometryEncoder.clearBuffer(resources.moments);
+        geometryEncoder.clearBuffer(resources.transportAov);
         const geometryPass = geometryEncoder.beginComputePass({ label: 'Offline primary G-buffer' });
         geometryPass.setPipeline(pipelines.geometry);
         geometryPass.setBindGroup(0, resources.geometryBindGroup);
@@ -793,6 +894,16 @@ export class WebGPURenderer {
             divideRoundUp(localHeight, WORKGROUP_SIZE),
           );
           pass.end();
+          if (sample + batch >= samplesPerPixel) {
+            const denoise = encoder.beginComputePass({ label: 'Offline edge-aware denoise' });
+            denoise.setPipeline(pipelines.denoise);
+            denoise.setBindGroup(0, resources.denoiseBindGroup);
+            denoise.dispatchWorkgroups(
+              divideRoundUp(localWidth, WORKGROUP_SIZE),
+              divideRoundUp(localHeight, WORKGROUP_SIZE),
+            );
+            denoise.end();
+          }
           device.queue.submit([encoder.finish()]);
           if ((sample / OFFLINE_SAMPLE_BATCH) % 8 === 7 || sample + batch >= samplesPerPixel) {
             await device.queue.onSubmittedWorkDone();
@@ -898,6 +1009,8 @@ export class WebGPURenderer {
   private destroyResources(): void {
     this.resources?.history.destroy();
     this.resources?.geometry.destroy();
+    this.resources?.moments.destroy();
+    this.resources?.transportAov.destroy();
     this.resources?.display.destroy();
     this.resources?.traceUniform.destroy();
     this.resources?.presentUniform.destroy();
@@ -927,6 +1040,9 @@ export class WebGPURenderer {
       effectiveEpsilon,
       pixelWorldSize: this.lastPrecision.pixelWorldSize,
       magnification: this.lastPrecision.magnification,
+      sceneKind: this.lastRequest?.scene.kind ?? 'mandelbulb',
+      labView: this.lastRequest?.scene.labView ?? 'beauty',
+      pathCountHigh: Math.floor(this.samples / 0x1_0000_0000),
       ...(reason ? { reason } : {}),
     };
   }
@@ -987,13 +1103,14 @@ async function createPipelines(
   const captureModule = await createShaderModule(device, 'PNG capture shader', CAPTURE_SHADER);
   device.pushErrorScope('validation');
   try {
-    const [progressive, offline, flight, geometry, shadeCached, clear, precisionTest, present, capture] =
+    const [progressive, offline, flight, geometry, shadeCached, denoise, clear, precisionTest, present, capture] =
       await Promise.all([
         computePipeline(device, traceModule, 'Progressive path trace pipeline', 'trace_progressive'),
         computePipeline(device, traceModule, 'Offline path trace pipeline', 'trace_offline'),
         computePipeline(device, traceModule, 'Flight preview pipeline', 'trace_flight'),
         computePipeline(device, traceModule, 'Visible geometry pipeline', 'trace_geometry'),
         computePipeline(device, traceModule, 'Cached surface shading pipeline', 'shade_cached_geometry'),
+        computePipeline(device, traceModule, 'Edge-aware denoise pipeline', 'denoise_display'),
         computePipeline(device, traceModule, 'Display clear pipeline', 'clear_display'),
         computePipeline(device, traceModule, 'Deep precision self-test pipeline', 'precision_self_test'),
         device.createRenderPipelineAsync({
@@ -1019,6 +1136,7 @@ async function createPipelines(
       flight,
       geometry,
       shadeCached,
+      denoise,
       clear,
       precisionTest,
       present,

@@ -4,6 +4,66 @@ export type Palette = [string, string, string];
 
 export type RendererMode = 'flight' | 'converging';
 
+export type SceneKind = 'mandelbulb' | 'mandelbrot-landscape';
+
+export type WheelScaleBehavior = 'shrink-explorer' | 'magnify-focus';
+
+export type LightingMode = 'geological-studio' | 'cave-headlamp';
+
+export type LabView =
+  | 'beauty'
+  | 'raw'
+  | 'albedo'
+  | 'normal'
+  | 'depth'
+  | 'distance'
+  | 'iterations'
+  | 'classification'
+  | 'march-steps'
+  | 'direct'
+  | 'diffuse'
+  | 'specular'
+  | 'variance'
+  | 'precision';
+
+export type CompositionGuide = 'none' | 'center' | 'thirds' | 'golden-ratio';
+
+/** JSON-safe exact binary value: coefficient * 2^exponent2. */
+export interface DyadicJSON {
+  coefficient: string;
+  exponent2: number;
+}
+
+/** Base-two scale kept split so hundreds of octaves never underflow on the host. */
+export interface BinaryScale {
+  octave: number;
+  fraction: number;
+}
+
+export interface LandscapeChart {
+  focusReal: DyadicJSON;
+  focusImaginary: DyadicJSON;
+  focusWorld: Vec3;
+  coordinateScale: BinaryScale;
+  qNear: number;
+  qFar: number;
+  heightAmplitude: number;
+}
+
+export interface SceneState {
+  kind: SceneKind;
+  wheelBehavior: WheelScaleBehavior;
+  /** Physical explorer/collision scale. It does not change pose or FOV. */
+  explorerScale: BinaryScale;
+  /** Fractal coordinate scale about the focus point. */
+  focusScale: BinaryScale;
+  lightingMode: LightingMode;
+  labView: LabView;
+  denoiserEnabled: boolean;
+  compositionGuide: CompositionGuide;
+  landscape: LandscapeChart;
+}
+
 export type PresetId = 'classic' | 'ember' | 'abyss';
 
 export interface RenderSettings {
@@ -17,6 +77,11 @@ export interface RenderSettings {
   viewLightIntensity: number;
   creviceStrength: number;
   environmentIntensity: number;
+  roughness: number;
+  specularF0: number;
+  domeAngularRadius: number;
+  denoiseStrength: number;
+  aperture: number;
   palette: Palette;
   palettePhase: number;
   fovDegrees: number;
@@ -42,11 +107,13 @@ export interface PresetDefinition {
   description: string;
   settings: RenderSettings;
   camera: CameraState;
+  scene: SceneState;
 }
 
 export interface ApplicationState {
   settings: RenderSettings;
   camera: CameraState;
+  scene: SceneState;
   activePreset: PresetId | null;
 }
 
@@ -63,4 +130,8 @@ export interface Telemetry {
   effectiveEpsilon: number;
   pixelWorldSize: number;
   magnification: number;
+  sceneKind: SceneKind;
+  labView: LabView;
+  explorerOctaves: number;
+  pathCountHigh: number;
 }

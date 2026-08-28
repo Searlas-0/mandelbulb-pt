@@ -3,6 +3,7 @@ import type {
   PresetDefinition,
   PresetId,
   RenderSettings,
+  SceneState,
   Telemetry,
 } from '../state';
 import type {
@@ -31,7 +32,7 @@ export type AnimationStudioRenderRequest =
     };
 
 export interface AnimationRecordingState {
-  readonly status: 'idle' | 'recording' | 'ready';
+  readonly status: 'idle' | 'recording' | 'settling' | 'ready';
   readonly durationSeconds?: number;
   readonly keyframeCount?: number;
 }
@@ -61,6 +62,8 @@ export type ExhibitOverlay =
 
 export interface ExhibitUICallbacks {
   onSettingsPatch?: (patch: Partial<RenderSettings>) => void;
+  onScenePatch?: (patch: Partial<SceneState>) => void;
+  onInspectPixel?: (x: number, y: number) => void | Promise<void>;
   onPresetSelect?: (presetId: PresetId) => void;
   onResetCamera?: () => void;
   onToggleFreeze?: (frozen: boolean) => void;
@@ -94,6 +97,7 @@ export interface ExhibitUI {
   setRecordingState(state: AnimationRecordingState): void;
   setAnimationProgress(progress: AnimationProgress | null): void;
   setAnimationVideo(video: AnimationVideoSource | null): void;
+  setPixelInspection(text: string | null): void;
   setPanelOpen(open: boolean, moveFocus?: boolean): void;
   announce(message: string): void;
   destroy(): void;

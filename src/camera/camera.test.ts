@@ -306,4 +306,50 @@ describe('CameraController interaction policy', () => {
 
     controller.dispose();
   });
+
+  it('delegates focus-pinned wheel scaling without mutating the legacy camera', () => {
+    const fakeDocument = Object.assign(new FakeEventTarget(), {
+      pointerLockElement: null as unknown,
+      exitPointerLock: vi.fn(),
+    });
+    const fakeWindow = new FakeEventTarget();
+    const element = Object.assign(new FakeEventTarget(), {
+      clientHeight: 800,
+      requestPointerLock: vi.fn(),
+      setPointerCapture: vi.fn(),
+      hasPointerCapture: vi.fn(() => false),
+      releasePointerCapture: vi.fn(),
+    });
+    vi.stubGlobal('document', fakeDocument);
+    vi.stubGlobal('window', fakeWindow);
+
+    const initial = createOrbitCamera({ yawDegrees: 0, pitchDegrees: 0, distance: 4 });
+    const changes = vi.fn();
+    const scaleGestures = vi.fn();
+    const controller = new CameraController(element as unknown as HTMLElement, {
+      initialState: initial,
+      onChange: changes,
+      onScaleGesture: scaleGestures,
+      wheelScaleBehavior: 'magnify-focus',
+      enableGamepad: false,
+    });
+    controller.setCenterSurfacePick({ distance: 1, point: [3, 0, 0] });
+    const preventDefault = vi.fn();
+    element.dispatch('wheel', {
+      deltaY: -480,
+      deltaMode: 0,
+      preventDefault,
+    });
+
+    expect(scaleGestures).toHaveBeenCalledWith({
+      behavior: 'magnify-focus',
+      deltaLog2: -1,
+      focus: [3, 0, 0],
+      source: 'wheel',
+    });
+    expect(controller.state).toEqual(initial);
+    expect(changes).not.toHaveBeenCalled();
+    expect(preventDefault).toHaveBeenCalledOnce();
+    controller.dispose();
+  });
 });

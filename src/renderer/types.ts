@@ -1,4 +1,4 @@
-import type { CameraState, RenderSettings, RendererMode, Vec3 } from '../state/types';
+import type { CameraState, RenderSettings, RendererMode, SceneState, Vec3 } from '../state/types';
 import type { PrecisionTier } from './precision';
 
 export type { RendererMode, Vec3 } from '../state/types';
@@ -10,10 +10,12 @@ export type RendererCamera = Readonly<CameraState>;
  * passed directly without coupling the GPU layer to the state store.
  */
 export type RendererSettings = Readonly<RenderSettings>;
+export type RendererScene = Readonly<SceneState>;
 
 export interface RenderRequest {
   readonly camera: RendererCamera;
   readonly settings: RendererSettings;
+  readonly scene: RendererScene;
   readonly mode: RendererMode;
   /** Optional deterministic salt for repeatable captures. */
   readonly seed?: number;
@@ -33,6 +35,9 @@ export interface RenderFrameResult {
   readonly effectiveEpsilon: number;
   readonly pixelWorldSize: number;
   readonly magnification: number;
+  readonly sceneKind: SceneState['kind'];
+  readonly labView: SceneState['labView'];
+  readonly pathCountHigh: number;
   readonly reason?: 'busy';
 }
 
@@ -52,6 +57,9 @@ export interface RendererTelemetry {
   readonly pixelWorldSize: number;
   readonly magnification: number;
   readonly deepPrecisionAvailable: boolean;
+  readonly sceneKind: SceneState['kind'];
+  readonly labView: SceneState['labView'];
+  readonly pathCountHigh: number;
 }
 
 export type RendererStatus =
@@ -76,6 +84,24 @@ export interface SurfacePick {
   /** World-space distance along the current center ray. */
   readonly distance: number;
   readonly normal: Vec3;
+}
+
+export interface PixelInspection {
+  readonly pixel: readonly [number, number];
+  readonly hit: boolean;
+  readonly distance: number;
+  readonly normal: Vec3;
+  readonly distanceEstimate: number;
+  readonly orbitIterations: number;
+  readonly classification: number;
+  readonly marchSteps: number;
+  readonly rawRadiance: Vec3;
+  readonly samples: number;
+  readonly variance: number;
+  readonly direct: number;
+  readonly diffuse: number;
+  readonly specular: number;
+  readonly maxBounces: number;
 }
 
 export interface TiledFrameProgress {

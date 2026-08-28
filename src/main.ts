@@ -1,10 +1,19 @@
 import './styles.css';
 
 import {
+  addVec3,
+  applyWheelScaleGesture,
   CameraController,
+  centerRayPoint,
   getCameraPose,
   MIN_LOG2_DISTANCE,
+  numberToDyadic,
+  proximitySpeedScale,
+  resolveSlidingCollision,
+  retargetCamera,
   scaleVec3,
+  subtractVec3,
+  type CameraScaleGesture,
 } from './camera';
 import {
   CameraPathRecorder,
@@ -23,11 +32,14 @@ import {
 } from './offline';
 import {
   ApplicationStateStore,
+  binaryScaleApproximate,
+  binaryScaleLog2,
   computeRenderResolution,
   createStateFromPreset,
   RenderModeController,
   stepFlightRenderScale,
   type FlightRenderScale,
+  type CameraState,
   type PresetId,
   type RenderResolution,
   type Telemetry,
@@ -70,6 +82,10 @@ let slowFlightFrames = 0;
 let fastFlightFrames = 0;
 let scaleCooldownUntil = 0;
 let lastPickedGeometrySignature = '';
+let latestSurfacePlane: {
+  point: [number, number, number];
+  normal: [number, number, number];
+} | null = null;
 let dollyMinimumLog2Distance = MIN_LOG2_DISTANCE;
 let cameraPathRecorder: CameraPathRecorder | null = null;
 let cameraPathRecordingStartedAt = 0;
@@ -96,6 +112,48 @@ const ui = createExhibitUI({
       } else {
         scheduleFrame();
       }
+    },
+    onScenePatch(patch): void {
+      const invalidation = store.patchScene(patch);
+      if (patch.wheelBehavior !== undefined) {
+        cameraController.setWheelScaleBehavior(patch.wheelBehavior);
+      }
+      if (invalidation === 'geometry') {
+        markInteraction();
+      } else {
+        modeController.forceConverging();
+        scheduleFrame();
+      }
+    },
+    async onInspectPixel(x, y): Promise<void> {
+      const activeRenderer = renderer;
+      if (!activeRenderer) {
+        throw new Error('The renderer is not ready.');
+      }
+      const inspection = await activeRenderer.inspectPixel(x, y);
+      const classification = inspection.classification === 1
+        ? 'certified interior / escaped bulb orbit'
+        : inspection.classification === 2
+          ? 'escaped exterior'
+          : inspection.classification === 3
+            ? 'iteration-capped bounded'
+            : 'unclassified';
+      ui.setPixelInspection([
+        `pixel (${inspection.pixel[0]}, ${inspection.pixel[1]})`,
+        `primary: ${inspection.hit ? `${inspection.distance.toExponential(5)} world units` : 'environment miss'}`,
+        `DE: ${inspection.distanceEstimate.toExponential(5)}`,
+        `orbit: ${inspection.orbitIterations.toFixed(0)} iterations · ${classification}`,
+        `march: ${inspection.marchSteps.toFixed(0)} steps + bracket refinement`,
+        `normal: (${inspection.normal.map((value) => value.toFixed(4)).join(', ')})`,
+        `raw L: (${inspection.rawRadiance.map((value) => value.toFixed(4)).join(', ')})`,
+        `paths: ${inspection.samples.toLocaleString()} · variance ${inspection.variance.toExponential(3)}`,
+        '',
+        'sampled path',
+        '0  camera ray → implicit surface',
+        '1  soft-dome NEE + Lambert/GGX MIS',
+        `2…${inspection.maxBounces}  BSDF sample → sphere-marched bounce`,
+        `AOV  direct ${inspection.direct.toFixed(4)} · diffuse ${inspection.diffuse.toFixed(4)} · specular ${inspection.specular.toFixed(4)}`,
+      ].join('\n'));
     },
     onPresetSelect(presetId): void {
       selectPreset(presetId);
@@ -127,6 +185,9 @@ const cameraController = new CameraController(canvas, {
   resetState: initialState.camera,
   getFovDegrees: () => store.state.settings.fovDegrees,
   onInteraction: markInteraction,
+  onScaleGesture: handleScaleGesture,
+  wheelScaleBehavior: initialState.scene.wheelBehavior,
+  constrainMovement: constrainCameraMovement,
   onChange(camera): void {
     store.setCamera(camera);
   },
@@ -141,6 +202,8 @@ const unsubscribeStore = store.subscribe((change) => {
 
   if (change.source === 'preset') {
     cameraController.setState(change.state.camera, true);
+    cameraController.setWheelScaleBehavior(change.state.scene.wheelBehavior);
+    latestSurfacePlane = null;
   }
 
   if (change.invalidation === 'geometry') {
@@ -197,6 +260,104 @@ function markInteraction(): void {
     renderer?.invalidate();
   }
   scheduleFrame();
+}
+
+function handleScaleGesture(gesture: CameraScaleGesture): void {
+  const before = store.state;
+  let scene = before.scene;
+  if (gesture.behavior === 'magnify-focus' && gesture.focus !== null) {
+    const focus = [...gesture.focus] as [number, number, number];
+    if (scene.kind === 'mandelbrot-landscape') {
+      const chartScale = binaryScaleApproximate(scene.landscape.coordinateScale)
+        * binaryScaleApproximate(scene.focusScale);
+      const real = approximateDyadic(scene.landscape.focusReal)
+        + (focus[0] - before.camera.pivot[0]) * chartScale;
+      const imaginary = approximateDyadic(scene.landscape.focusImaginary)
+        + (focus[1] - before.camera.pivot[1]) * chartScale;
+      scene = {
+        ...scene,
+        landscape: {
+          ...scene.landscape,
+          focusReal: numberToDyadic(real),
+          focusImaginary: numberToDyadic(imaginary),
+          focusWorld: focus,
+        },
+      };
+    }
+    const focusedCamera = retargetCamera(before.camera, focus);
+    store.setCamera(focusedCamera);
+    cameraController.setState(focusedCamera);
+  }
+
+  const scaled = applyWheelScaleGesture(
+    {
+      behavior: gesture.behavior,
+      explorerScale: scene.explorerScale,
+      focusScale: scene.focusScale,
+      focus: null,
+    },
+    gesture.deltaLog2,
+    { focus: gesture.focus },
+  );
+  store.patchScene({
+    ...scene,
+    wheelBehavior: gesture.behavior,
+    explorerScale: scaled.explorerScale,
+    focusScale: scaled.focusScale,
+  });
+}
+
+function constrainCameraMovement(previous: CameraState, requested: CameraState): CameraState {
+  const explorerScale = binaryScaleApproximate(store.state.scene.explorerScale);
+  const motionScale = Math.max(2 ** -40, Math.min(1, explorerScale));
+  let displacement = scaleVec3(subtractVec3(requested.pivot, previous.pivot), motionScale);
+  const plane = latestSurfacePlane;
+  if (plane === null) {
+    return { ...requested, pivot: addVec3(previous.pivot, displacement) };
+  }
+
+  const start = getCameraPose(previous).position;
+  const relative = subtractVec3(start, plane.point);
+  const signedDistance = relative[0] * plane.normal[0]
+    + relative[1] * plane.normal[1]
+    + relative[2] * plane.normal[2];
+  const radius = Math.max(1e-10, getCameraPose(previous).distance * 0.018 * motionScale);
+  if (signedDistance > radius * 16) {
+    return { ...requested, pivot: addVec3(previous.pivot, displacement) };
+  }
+  displacement = scaleVec3(
+    displacement,
+    proximitySpeedScale(signedDistance, {
+      radius,
+      brakingRadii: 8,
+      minimumSpeedScale: 0.035,
+    }),
+  );
+  const collision = resolveSlidingCollision(
+    start,
+    displacement,
+    (position) => ({
+      distance:
+        (position[0] - plane.point[0]) * plane.normal[0]
+        + (position[1] - plane.point[1]) * plane.normal[1]
+        + (position[2] - plane.point[2]) * plane.normal[2],
+      normal: plane.normal,
+    }),
+    { radius, marchSafety: 0.72, maximumSlides: 3 },
+  );
+  return {
+    ...requested,
+    pivot: addVec3(previous.pivot, collision.appliedDisplacement),
+  };
+}
+
+function approximateDyadic(value: { coefficient: string; exponent2: number }): number {
+  try {
+    return Number(BigInt(value.coefficient))
+      * 2 ** Math.max(-1_074, Math.min(1_023, value.exponent2));
+  } catch {
+    return 0;
+  }
 }
 
 function scheduleFrame(): void {
@@ -258,6 +419,7 @@ async function renderFrame(timestamp: number): Promise<void> {
     const request = {
       camera: state.camera,
       settings: state.settings,
+      scene: state.scene,
       mode: modeUpdate.mode,
     } as const;
     const result = await activeRenderer.renderFrame(request);
@@ -337,10 +499,30 @@ async function updateCenterSurfacePick(
   const currentSignature = createGeometrySignature({
     camera: current.camera,
     settings: current.settings,
+    scene: current.scene,
     mode: 'converging',
   });
   if (currentSignature === signature) {
-    cameraController.setCenterSurfacePick(pick);
+    if (pick === null) {
+      latestSurfacePlane = null;
+      cameraController.setCenterSurfacePick(null);
+      return;
+    }
+    const point = centerRayPoint(current.camera, pick.distance);
+    if (point === null) {
+      cameraController.setCenterSurfacePick(pick);
+      return;
+    }
+    const cameraPosition = getCameraPose(current.camera).position;
+    const towardCamera = subtractVec3(cameraPosition, point);
+    const orientation = towardCamera[0] * pick.normal[0]
+      + towardCamera[1] * pick.normal[1]
+      + towardCamera[2] * pick.normal[2];
+    const normal = orientation >= 0
+      ? [...pick.normal] as [number, number, number]
+      : scaleVec3(pick.normal, -1);
+    latestSurfacePlane = { point, normal };
+    cameraController.setCenterSurfacePick({ ...pick, point, normal });
   }
 }
 
@@ -371,13 +553,14 @@ function updateTelemetry(result: RenderFrameResult, resolution: RenderResolution
     renderScale: resolution.renderScale,
     minimumSamples: result.samples,
     geometryStatus: result.geometryStatus,
-    precisionTier:
-      store.state.camera.log2Distance <= dollyMinimumLog2Distance + 1e-6
-        ? 'limit'
-        : result.precisionTier,
+    precisionTier: result.precisionTier,
     effectiveEpsilon: result.effectiveEpsilon,
     pixelWorldSize: result.pixelWorldSize,
     magnification: result.magnification,
+    sceneKind: result.sceneKind,
+    labView: result.labView,
+    explorerOctaves: binaryScaleLog2(store.state.scene.explorerScale),
+    pathCountHigh: result.pathCountHigh,
   };
   ui.setTelemetry(telemetry);
 }
@@ -558,6 +741,7 @@ async function saveCurrentImage(): Promise<void> {
         result = await activeRenderer.renderFrame({
           camera: snapshot.camera,
           settings: snapshot.settings,
+          scene: snapshot.scene,
           mode: 'converging',
         });
         updateTelemetry(result, resolution);
@@ -756,6 +940,7 @@ async function renderAnimation(request: AnimationStudioRenderRequest): Promise<v
           {
             camera: context.frame.camera,
             settings: snapshot.settings,
+            scene: snapshot.scene,
             mode: 'converging',
             seed: (0x6d2b79f5 ^ context.frame.frameIndex) >>> 0,
           },

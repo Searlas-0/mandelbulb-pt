@@ -1,5 +1,6 @@
 import { createOrbitCamera, cloneCamera } from '../camera/math';
 import { cloneSettings, DEFAULT_SETTINGS } from './settings';
+import { cloneScene, DEFAULT_SCENE } from './scene';
 import type {
   ApplicationState,
   PresetDefinition,
@@ -24,10 +25,11 @@ export const PRESETS: Readonly<Record<PresetId, PresetDefinition>> = {
       power: 8,
       maxIterations: 36,
       bailout: 4,
-      palette: ['#07131e', '#2ec4b6', '#ffe6b0'],
-      palettePhase: 0.25,
-      maxBounces: 2,
+      palette: ['#171a1b', '#806244', '#d4a35d'],
+      palettePhase: 0.22,
+      maxBounces: 5,
     }),
+    scene: cloneScene(DEFAULT_SCENE),
     camera: createOrbitCamera({
       yawDegrees: 35,
       pitchDegrees: 12,
@@ -44,8 +46,9 @@ export const PRESETS: Readonly<Record<PresetId, PresetDefinition>> = {
       bailout: 4,
       palette: ['#160b10', '#ff7043', '#ffd166'],
       palettePhase: 0.58,
-      maxBounces: 2,
+      maxBounces: 5,
     }),
+    scene: cloneScene(DEFAULT_SCENE),
     camera: createOrbitCamera({
       yawDegrees: -35,
       pitchDegrees: 18,
@@ -62,8 +65,9 @@ export const PRESETS: Readonly<Record<PresetId, PresetDefinition>> = {
       bailout: 6,
       palette: ['#040817', '#7b61ff', '#5ce1e6'],
       palettePhase: 0.1,
-      maxBounces: 3,
+      maxBounces: 6,
     }),
+    scene: cloneScene(DEFAULT_SCENE),
     camera: createOrbitCamera({
       yawDegrees: 120,
       pitchDegrees: -8,
@@ -83,6 +87,7 @@ export function createStateFromPreset(presetId: PresetId = 'classic'): Applicati
   return {
     settings: cloneSettings(preset.settings),
     camera: cloneCamera(preset.camera),
+    scene: cloneScene(preset.scene),
     activePreset: presetId,
   };
 }
@@ -96,6 +101,7 @@ export function cloneApplicationState(state: ApplicationState): ApplicationState
   return {
     settings: cloneSettings(state.settings),
     camera: cloneCamera(state.camera),
+    scene: cloneScene(state.scene),
     activePreset: state.activePreset,
   };
 }

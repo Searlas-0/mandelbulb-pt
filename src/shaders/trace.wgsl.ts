@@ -2,8 +2,8 @@ export const TRACE_SHADER = /* wgsl */ `
 const TWO_PI: f32 = 6.283185307179586;
 const MAX_FRACTAL_ITERATIONS: u32 = 256u;
 const MAX_PRIMARY_STEPS: u32 = 512u;
-const MAX_SECONDARY_STEPS: u32 = 160u;
-const MAX_PATH_BOUNCES: u32 = 3u;
+const MAX_SECONDARY_STEPS: u32 = 192u;
+const MAX_PATH_BOUNCES: u32 = 8u;
 const MAX_OFFLINE_BATCH: u32 = 4u;
 
 struct TraceUniforms {
@@ -25,6 +25,17 @@ struct TraceUniforms {
   limits: vec4u,
   // x: seed, y: sample high word, z: offline batch, w: deep precision flag
   random: vec4u,
+  // x: GGX roughness, y: dielectric F0, z: dome angular radius, w: denoise
+  material: vec4f,
+  // x: scene kind, y: Lab view, z: lighting mode, w: denoiser enabled
+  scene_flags: vec4u,
+  // x: focus scale mantissa, y: focus octave, z: explorer log2 scale, w: aperture
+  scene_scale: vec4f,
+  // xy: Mandelbrot focus, zw: log-distance chart clamps
+  landscape_focus: vec4f,
+  // x: height, y: chart mantissa, z: chart octave, w: focus log2
+  landscape_shape: vec4f,
+  landscape_focus_world: vec4f,
 };
 
 struct DistanceResult {
@@ -40,12 +51,43 @@ struct RayHit {
   epsilon: f32,
   trap: f32,
   iterations: f32,
+  estimate: f32,
+  classification: f32,
+  steps: f32,
   hit: bool,
 };
 
 struct Basis {
   tangent: vec3f,
   bitangent: vec3f,
+};
+
+struct CameraRay {
+  origin: vec3f,
+  direction: vec3f,
+};
+
+struct BsdfEvaluation {
+  value: vec3f,
+  diffuse: vec3f,
+  specular: vec3f,
+  pdf: f32,
+};
+
+struct BsdfSample {
+  direction: vec3f,
+  weight: vec3f,
+  pdf: f32,
+  specular: bool,
+};
+
+struct PathSample {
+  radiance: vec3f,
+  direct: f32,
+  diffuse: f32,
+  specular: f32,
+  guide_primary: vec4f,
+  guide_detail: vec4f,
 };
 
 struct DS {
@@ -66,6 +108,9 @@ struct DS3 {
 @group(0) @binding(2) var<storage, read_write> geometry: array<vec4f>;
 @group(0) @binding(3) var display: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(4) var<storage, read_write> precision_test_output: array<vec4f>;
+// Running luminance mean/M2 and three transport AOV means.
+@group(0) @binding(5) var<storage, read_write> moments: array<vec4f>;
+@group(0) @binding(6) var<storage, read_write> transport_aov: array<vec4f>;
 
 fn ds_from(value: f32) -> DS {
   return DS(value, 0.0);
@@ -351,6 +396,89 @@ fn mandelbulb_distance(local_point: vec3f) -> DistanceResult {
   return mandelbulb_distance_f32(absolute_point_f32(local_point));
 }
 
+fn quintic_smooth(value: f32) -> f32 {
+  let t = clamp(value, 0.0, 1.0);
+  return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+}
+
+fn certified_mandelbrot_interior(c: vec2f) -> bool {
+  let shifted = c - vec2f(0.25, 0.0);
+  let q = dot(shifted, shifted);
+  let cardioid = q * (q + shifted.x) <= 0.25 * c.y * c.y;
+  let period_two = dot(c + vec2f(1.0, 0.0), c + vec2f(1.0, 0.0)) <= 0.0625;
+  return cardioid || period_two;
+}
+
+// Returns log2 of the exterior distance in distance, raw DE in trap, and a
+// classification code in escaped: 1 certified interior, 2 escaped, 3 bounded.
+fn mandelbrot_orbit(c: vec2f) -> DistanceResult {
+  if (certified_mandelbrot_interior(c)) {
+    return DistanceResult(-128.0, 0.0, 0.0, 1.0);
+  }
+  var z = vec2f(0.0);
+  var derivative = vec2f(0.0);
+  var iteration = 0u;
+  var did_escape = false;
+  for (var i = 0u; i < MAX_FRACTAL_ITERATIONS; i = i + 1u) {
+    if (i >= uniforms.limits.x) {
+      break;
+    }
+    derivative = vec2f(
+      2.0 * (z.x * derivative.x - z.y * derivative.y) + 1.0,
+      2.0 * (z.x * derivative.y + z.y * derivative.x)
+    );
+    z = vec2f(z.x * z.x - z.y * z.y, 2.0 * z.x * z.y) + c;
+    iteration = i + 1u;
+    if (dot(z, z) > 256.0) {
+      did_escape = true;
+      break;
+    }
+  }
+  if (!did_escape) {
+    return DistanceResult(-128.0, 0.0, f32(iteration), 3.0);
+  }
+  let radius = max(length(z), 1.000001);
+  let estimate = max(0.5 * radius * log(radius) / max(length(derivative), 1e-30), 1e-38);
+  return DistanceResult(log2(estimate), estimate, f32(iteration), 2.0);
+}
+
+fn landscape_coordinate_scale() -> f32 {
+  let chart = uniforms.landscape_shape.y * exp2(clamp(uniforms.landscape_shape.z, -120.0, 120.0));
+  return max(abs(chart * uniforms.camera_pivot_hi_scale.w), 1e-38);
+}
+
+fn landscape_chart(local_xy: vec2f) -> DistanceResult {
+  let coordinate_scale = landscape_coordinate_scale();
+  let c = uniforms.landscape_focus.xy + local_xy * coordinate_scale;
+  let orbit = mandelbrot_orbit(c);
+  let q_near = uniforms.landscape_focus.z;
+  let q_far = max(q_near + 0.25, uniforms.landscape_focus.w);
+  let normalized_log_distance = orbit.distance - log2(coordinate_scale);
+  let t = (q_far - normalized_log_distance) / (q_far - q_near);
+  let profile = select(quintic_smooth(t), 1.0, orbit.escaped != 2.0);
+  // The focus is vertically pinned to zero. This is a scale-normalized chart,
+  // not a fixed Euclidean embedding of the Mandelbrot set.
+  let height = uniforms.landscape_shape.x * (profile - 1.0);
+  return DistanceResult(height, orbit.trap / coordinate_scale, orbit.iterations, orbit.escaped);
+}
+
+fn scene_signed_field(local_point: vec3f) -> f32 {
+  if (uniforms.scene_flags.x == 1u) {
+    return local_point.z - landscape_chart(local_point.xy).distance;
+  }
+  return mandelbulb_distance(local_point).distance;
+}
+
+fn scene_distance(local_point: vec3f) -> DistanceResult {
+  if (uniforms.scene_flags.x == 1u) {
+    let chart = landscape_chart(local_point.xy);
+    // Tangent-plane distance with a conservative global slope guard. Bracketed
+    // refinement in march_ray supplies the final intersection accuracy.
+    return DistanceResult(abs(local_point.z - chart.distance) * 0.38, chart.trap, chart.iterations, chart.escaped);
+  }
+  return mandelbulb_distance(local_point);
+}
+
 fn accepted_epsilon(distance_along_ray: f32, secondary: bool) -> f32 {
   let full_height = max(f32(uniforms.full_resolution_tile_origin.y), 1.0);
   let footprint = 2.0 * max(distance_along_ray, 0.25) * uniforms.camera_pivot_lo_fov.w / full_height;
@@ -371,28 +499,54 @@ fn march_ray(origin: vec3f, direction: vec3f, secondary: bool) -> RayHit {
   var position = origin;
   var last = DistanceResult(0.0, 0.0, 0.0, 0.0);
   var epsilon = accepted_epsilon(1.0, secondary);
+  var previous_distance = 0.0;
+  var previous_field = scene_signed_field(origin);
 
   for (var step = 0u; step < MAX_PRIMARY_STEPS; step = step + 1u) {
-    if (step >= step_limit || distance_along_ray * scale > 8.0) {
+    if (step >= step_limit || distance_along_ray * scale > 8.0 || distance_along_ray > 24.0) {
       break;
     }
     position = origin + direction * distance_along_ray;
-    let approximate = absolute_point_f32(position);
-    if (length(approximate) > bound && dot(approximate, direction) > 0.0) {
-      break;
+    if (uniforms.scene_flags.x == 0u) {
+      let approximate = absolute_point_f32(position);
+      if (length(approximate) > bound && dot(approximate, direction) > 0.0) {
+        break;
+      }
     }
-    last = mandelbulb_distance(position);
+    last = scene_distance(position);
     epsilon = accepted_epsilon(distance_along_ray, secondary);
-    if (last.distance < epsilon) {
-      return RayHit(position, distance_along_ray, epsilon, last.trap, last.iterations, true);
+    let field = scene_signed_field(position);
+    if (uniforms.scene_flags.x == 1u && step > 0u && (abs(field) < epsilon || field * previous_field < 0.0)) {
+      var lower = previous_distance;
+      var upper = distance_along_ray;
+      var lower_field = previous_field;
+      for (var refinement = 0u; refinement < 8u; refinement = refinement + 1u) {
+        let midpoint = 0.5 * (lower + upper);
+        let midpoint_field = scene_signed_field(origin + direction * midpoint);
+        if (midpoint_field * lower_field <= 0.0) {
+          upper = midpoint;
+        } else {
+          lower = midpoint;
+          lower_field = midpoint_field;
+        }
+      }
+      distance_along_ray = 0.5 * (lower + upper);
+      position = origin + direction * distance_along_ray;
+      last = scene_distance(position);
+      return RayHit(position, distance_along_ray, epsilon, last.trap, last.iterations, last.distance, last.escaped, f32(step + 1u), true);
     }
+    if (uniforms.scene_flags.x == 0u && last.distance < epsilon) {
+      return RayHit(position, distance_along_ray, epsilon, last.trap, last.iterations, last.distance, last.escaped, f32(step + 1u), true);
+    }
+    previous_distance = distance_along_ray;
+    previous_field = field;
     let safe_step = max(last.distance * uniforms.camera_up_safety.w, epsilon * 0.2);
     distance_along_ray = distance_along_ray + safe_step;
     if (!(distance_along_ray >= 0.0)) {
       break;
     }
   }
-  return RayHit(position, distance_along_ray, epsilon, last.trap, last.iterations, false);
+  return RayHit(position, distance_along_ray, epsilon, last.trap, last.iterations, last.distance, last.escaped, f32(step_limit), false);
 }
 
 fn surface_normal(position: vec3f, local_epsilon: f32) -> vec3f {
@@ -401,14 +555,23 @@ fn surface_normal(position: vec3f, local_epsilon: f32) -> vec3f {
   let k1 = vec3f(-1.0, -1.0, 1.0);
   let k2 = vec3f(-1.0, 1.0, -1.0);
   let k3 = vec3f(1.0, 1.0, 1.0);
-  let gradient =
-    k0 * mandelbulb_distance(position + epsilon * k0).distance +
-    k1 * mandelbulb_distance(position + epsilon * k1).distance +
-    k2 * mandelbulb_distance(position + epsilon * k2).distance +
-    k3 * mandelbulb_distance(position + epsilon * k3).distance;
+  var gradient: vec3f;
+  if (uniforms.scene_flags.x == 1u) {
+    gradient =
+      k0 * scene_signed_field(position + epsilon * k0) +
+      k1 * scene_signed_field(position + epsilon * k1) +
+      k2 * scene_signed_field(position + epsilon * k2) +
+      k3 * scene_signed_field(position + epsilon * k3);
+  } else {
+    gradient =
+      k0 * scene_distance(position + epsilon * k0).distance +
+      k1 * scene_distance(position + epsilon * k1).distance +
+      k2 * scene_distance(position + epsilon * k2).distance +
+      k3 * scene_distance(position + epsilon * k3).distance;
+  }
   let magnitude = length(gradient);
   if (!(magnitude > 1e-12)) {
-    return normalize(absolute_point_f32(position) + vec3f(1e-6, 0.0, 0.0));
+    return select(normalize(absolute_point_f32(position) + vec3f(1e-6, 0.0, 0.0)), vec3f(0.0, 0.0, 1.0), uniforms.scene_flags.x == 1u);
   }
   return gradient / magnitude;
 }
@@ -482,29 +645,163 @@ fn material_albedo(trap: f32, iterations: f32) -> vec3f {
   } else {
     color = mix(uniforms.palette_b_phase.xyz, uniforms.palette_c_bound.xyz, (coordinate - 0.5) * 2.0);
   }
-  return clamp(linearize_srgb(color), vec3f(0.018), vec3f(0.92));
+  return clamp(linearize_srgb(color), vec3f(0.012), vec3f(0.78));
+}
+
+fn luminance(color: vec3f) -> f32 {
+  return dot(color, vec3f(0.2126, 0.7152, 0.0722));
 }
 
 fn environment_radiance(direction: vec3f) -> vec3f {
   let forward = normalize(uniforms.camera_forward_precision.xyz);
   let dome_axis = -forward;
-  let dome = select(0.0, uniforms.lighting.x, dot(direction, dome_axis) > 0.0);
-  let vertical = 0.2 + 0.8 * clamp(direction.z * 0.5 + 0.5, 0.0, 1.0);
-  let background = mix(vec3f(0.025), vec3f(0.16), vertical) * uniforms.lighting.y;
-  return vec3f(dome) + background;
+  let cosine_radius = cos(uniforms.material.z);
+  let dome = smoothstep(cosine_radius, 1.0, dot(direction, dome_axis));
+  let vertical = 0.3 + 0.7 * clamp(direction.z * 0.5 + 0.5, 0.0, 1.0);
+  let background = mix(vec3f(0.018, 0.022, 0.024), vec3f(0.11, 0.125, 0.13), vertical)
+    * uniforms.lighting.y;
+  let studio = vec3f(1.0, 0.965, 0.91) * uniforms.lighting.x * dome;
+  return background + studio;
 }
 
-fn analytic_surface(albedo: vec3f, normal: vec3f) -> vec3f {
-  let dome_axis = -normalize(uniforms.camera_forward_precision.xyz);
-  let dome_irradiance = 0.5 * (1.0 + clamp(dot(normal, dome_axis), -1.0, 1.0));
-  let ambient = uniforms.lighting.y * 0.12;
-  return albedo * (uniforms.lighting.x * dome_irradiance + ambient);
+fn fresnel_schlick(cosine: f32) -> vec3f {
+  let f0 = vec3f(uniforms.material.y);
+  return f0 + (vec3f(1.0) - f0) * pow(1.0 - clamp(cosine, 0.0, 1.0), 5.0);
 }
 
-fn camera_direction(local_pixel: vec2u) -> vec3f {
+fn ggx_distribution(normal_dot_half: f32) -> f32 {
+  let alpha = uniforms.material.x * uniforms.material.x;
+  let alpha2 = alpha * alpha;
+  let denominator = normal_dot_half * normal_dot_half * (alpha2 - 1.0) + 1.0;
+  return alpha2 / max(3.14159265359 * denominator * denominator, 1e-7);
+}
+
+fn smith_g1(normal_dot_direction: f32) -> f32 {
+  let alpha = uniforms.material.x * uniforms.material.x;
+  let alpha2 = alpha * alpha;
+  let cosine2 = normal_dot_direction * normal_dot_direction;
+  return 2.0 * normal_dot_direction /
+    max(normal_dot_direction + sqrt(alpha2 + (1.0 - alpha2) * cosine2), 1e-6);
+}
+
+fn evaluate_bsdf(normal: vec3f, view: vec3f, light: vec3f, albedo: vec3f) -> BsdfEvaluation {
+  let n_dot_v = max(dot(normal, view), 0.0);
+  let n_dot_l = max(dot(normal, light), 0.0);
+  if (!(n_dot_v > 0.0 && n_dot_l > 0.0)) {
+    return BsdfEvaluation(vec3f(0.0), vec3f(0.0), vec3f(0.0), 0.0);
+  }
+  let half_vector = normalize(view + light);
+  let n_dot_h = max(dot(normal, half_vector), 0.0);
+  let v_dot_h = max(dot(view, half_vector), 1e-6);
+  let fresnel = fresnel_schlick(v_dot_h);
+  let diffuse = (vec3f(1.0) - fresnel) * albedo * (1.0 / 3.14159265359);
+  let specular = fresnel * ggx_distribution(n_dot_h)
+    * smith_g1(n_dot_v) * smith_g1(n_dot_l)
+    / max(4.0 * n_dot_v * n_dot_l, 1e-6);
+  let diffuse_pdf = n_dot_l * (1.0 / 3.14159265359);
+  let specular_pdf = ggx_distribution(n_dot_h) * n_dot_h / max(4.0 * v_dot_h, 1e-6);
+  return BsdfEvaluation(diffuse + specular, diffuse, specular, 0.75 * diffuse_pdf + 0.25 * specular_pdf);
+}
+
+fn sample_uniform_cone(axis: vec3f, cosine_radius: f32, state: ptr<function, u32>) -> vec3f {
+  let z = mix(cosine_radius, 1.0, random_float(state));
+  let radial = sqrt(max(0.0, 1.0 - z * z));
+  let angle = TWO_PI * random_float(state);
+  let basis = make_basis(axis);
+  return normalize(
+    basis.tangent * (radial * cos(angle))
+    + basis.bitangent * (radial * sin(angle))
+    + axis * z
+  );
+}
+
+fn dome_pdf(direction: vec3f) -> f32 {
+  let axis = -normalize(uniforms.camera_forward_precision.xyz);
+  let cosine_radius = cos(uniforms.material.z);
+  let solid_angle = TWO_PI * max(1.0 - cosine_radius, 1e-5);
+  return select(0.0, 1.0 / solid_angle, dot(direction, axis) >= cosine_radius);
+}
+
+fn sample_dome(state: ptr<function, u32>) -> vec3f {
+  let axis = -normalize(uniforms.camera_forward_precision.xyz);
+  if (uniforms.scene_flags.z == 1u) {
+    return sample_uniform_cone(axis, cos(min(uniforms.material.z, 0.42)), state);
+  }
+  return sample_uniform_cone(axis, cos(uniforms.material.z), state);
+}
+
+fn power_heuristic(first_pdf: f32, second_pdf: f32) -> f32 {
+  let first = first_pdf * first_pdf;
+  let second = second_pdf * second_pdf;
+  return first / max(first + second, 1e-12);
+}
+
+fn sample_ggx_half(normal: vec3f, state: ptr<function, u32>) -> vec3f {
+  let alpha = uniforms.material.x * uniforms.material.x;
+  let alpha2 = alpha * alpha;
+  let u1 = random_float(state);
+  let u2 = random_float(state);
+  let cosine = sqrt((1.0 - u1) / max(1.0 + (alpha2 - 1.0) * u1, 1e-6));
+  let sine = sqrt(max(0.0, 1.0 - cosine * cosine));
+  let angle = TWO_PI * u2;
+  let basis = make_basis(normal);
+  return normalize(
+    basis.tangent * (sine * cos(angle))
+    + basis.bitangent * (sine * sin(angle))
+    + normal * cosine
+  );
+}
+
+fn sample_bsdf(normal: vec3f, view: vec3f, albedo: vec3f, state: ptr<function, u32>) -> BsdfSample {
+  let choose_specular = random_float(state) >= 0.75;
+  var direction: vec3f;
+  if (choose_specular) {
+    direction = reflect(-view, sample_ggx_half(normal, state));
+    if (dot(normal, direction) <= 0.0) {
+      direction = sample_cosine_hemisphere(normal, state);
+    }
+  } else {
+    direction = sample_cosine_hemisphere(normal, state);
+  }
+  let evaluation = evaluate_bsdf(normal, view, direction, albedo);
+  let cosine = max(dot(normal, direction), 0.0);
+  return BsdfSample(
+    direction,
+    evaluation.value * cosine / max(evaluation.pdf, 1e-8),
+    evaluation.pdf,
+    choose_specular
+  );
+}
+
+fn ambient_occlusion(position: vec3f, normal: vec3f, epsilon: f32) -> f32 {
+  var occlusion = 0.0;
+  var weight = 1.0;
+  for (var index = 1u; index <= 4u; index = index + 1u) {
+    let expected = max(epsilon * 5.0, 0.018) * f32(index);
+    let actual = scene_distance(position + normal * expected).distance;
+    occlusion = occlusion + max(0.0, expected - actual) * weight / max(expected, 1e-6);
+    weight = weight * 0.55;
+  }
+  return clamp(1.0 - uniforms.lighting.z * occlusion, 0.32, 1.0);
+}
+
+fn analytic_surface(albedo: vec3f, normal: vec3f, view: vec3f, position: vec3f, epsilon: f32) -> vec3f {
+  let light = select(
+    -normalize(uniforms.camera_forward_precision.xyz),
+    normalize(-position),
+    uniforms.scene_flags.z == 1u
+  );
+  let evaluation = evaluate_bsdf(normal, view, light, albedo);
+  let n_dot_l = max(dot(normal, light), 0.0);
+  let fill = albedo * uniforms.lighting.y * 0.18;
+  let direct = evaluation.value * n_dot_l * uniforms.lighting.x * 1.8;
+  return (direct + fill) * ambient_occlusion(position, normal, epsilon);
+}
+
+fn camera_direction_offset(local_pixel: vec2u, sample_offset: vec2f) -> vec3f {
   let full_resolution = vec2f(uniforms.full_resolution_tile_origin.xy);
   let global_pixel = vec2f(local_pixel + uniforms.full_resolution_tile_origin.zw);
-  var ndc = ((global_pixel + vec2f(0.5)) / full_resolution) * 2.0 - vec2f(1.0);
+  var ndc = ((global_pixel + sample_offset) / full_resolution) * 2.0 - vec2f(1.0);
   ndc.y = -ndc.y;
   let forward = normalize(uniforms.camera_forward_precision.xyz);
   let right = normalize(uniforms.camera_right_epsilon.xyz);
@@ -516,6 +813,10 @@ fn camera_direction(local_pixel: vec2u) -> vec3f {
   );
 }
 
+fn camera_direction(local_pixel: vec2u) -> vec3f {
+  return camera_direction_offset(local_pixel, vec2f(0.5));
+}
+
 fn camera_origin() -> vec3f {
   return -normalize(uniforms.camera_forward_precision.xyz);
 }
@@ -524,78 +825,220 @@ fn trace_primary(pixel: vec2u) -> RayHit {
   return march_ray(camera_origin(), camera_direction(pixel), false);
 }
 
+fn stochastic_camera_ray(pixel: vec2u, state: ptr<function, u32>) -> CameraRay {
+  let jitter = vec2f(random_float(state), random_float(state));
+  let pinhole_direction = camera_direction_offset(pixel, jitter);
+  let aperture = uniforms.scene_scale.w;
+  if (!(aperture > 0.0)) {
+    return CameraRay(camera_origin(), pinhole_direction);
+  }
+  let disk_radius = sqrt(random_float(state)) * aperture;
+  let disk_angle = TWO_PI * random_float(state);
+  let lens_offset = normalize(uniforms.camera_right_epsilon.xyz) * (disk_radius * cos(disk_angle))
+    + normalize(uniforms.camera_up_safety.xyz) * (disk_radius * sin(disk_angle));
+  let forward = normalize(uniforms.camera_forward_precision.xyz);
+  let focus_point = camera_origin() + pinhole_direction / max(dot(pinhole_direction, forward), 0.05);
+  let origin = camera_origin() + lens_offset;
+  return CameraRay(origin, normalize(focus_point - origin));
+}
+
 fn orient_normal(normal: vec3f, ray_direction: vec3f) -> vec3f {
   return select(normal, -normal, dot(normal, ray_direction) > 0.0);
 }
 
-fn trace_indirect(pixel: vec2u, sample_index: u32, record: vec4f) -> vec3f {
-  if (record.x < 0.0 || uniforms.limits.z <= 1u) {
-    return vec3f(0.0);
-  }
+fn trace_path(pixel: vec2u, sample_index: u32) -> PathSample {
   let width = uniforms.full_resolution_tile_origin.x;
   let global_pixel = pixel + uniforms.full_resolution_tile_origin.zw;
   var random_state = pcg_hash(
     global_pixel.x + global_pixel.y * width + sample_index * 0x9e3779b9u +
     uniforms.random.x + uniforms.random.y * 0x85ebca6bu
   );
-  let primary_direction = camera_direction(pixel);
-  var normal = decode_octahedral(bitcast<u32>(record.w));
-  normal = orient_normal(normal, primary_direction);
-  let primary_albedo = material_albedo(record.y, record.z);
-  var throughput = primary_albedo;
-  var origin = camera_origin() + primary_direction * record.x + normal * accepted_epsilon(record.x, true) * 4.0;
-  var direction = sample_cosine_hemisphere(normal, &random_state);
+  let camera_ray = stochastic_camera_ray(pixel, &random_state);
+  var origin = camera_ray.origin;
+  var direction = camera_ray.direction;
+  var throughput = vec3f(1.0);
+  var radiance = vec3f(0.0);
+  var direct_aov = 0.0;
+  var diffuse_aov = 0.0;
+  var specular_aov = 0.0;
+  var previous_pdf = 0.0;
+  var previous_specular = false;
+  var guide_primary = vec4f(-1.0, 0.0, 0.0, 0.0);
+  var guide_detail = vec4f(0.0);
 
-  for (var bounce = 1u; bounce < MAX_PATH_BOUNCES; bounce = bounce + 1u) {
+  for (var bounce = 0u; bounce < MAX_PATH_BOUNCES; bounce = bounce + 1u) {
     if (bounce >= uniforms.limits.z) {
       break;
     }
     let hit = march_ray(origin, direction, true);
     if (!hit.hit) {
-      return throughput * environment_radiance(direction);
+      let light_pdf = dome_pdf(direction);
+      let mis = select(1.0, power_heuristic(previous_pdf, light_pdf), bounce > 0u);
+      let escaped = throughput * environment_radiance(direction) * mis;
+      radiance = radiance + escaped;
+      if (previous_specular) {
+        specular_aov = specular_aov + luminance(escaped);
+      } else {
+        diffuse_aov = diffuse_aov + luminance(escaped);
+      }
+      break;
     }
-    var next_normal = surface_normal(hit.position, hit.epsilon);
-    next_normal = orient_normal(next_normal, direction);
-    throughput = throughput * material_albedo(hit.trap, hit.iterations);
-    origin = hit.position + next_normal * hit.epsilon * 4.0;
-    direction = sample_cosine_hemisphere(next_normal, &random_state);
+    var normal = surface_normal(hit.position, hit.epsilon);
+    normal = orient_normal(normal, direction);
+    if (bounce == 0u) {
+      guide_primary = vec4f(
+        hit.distance,
+        hit.trap,
+        hit.iterations,
+        bitcast<f32>(encode_octahedral(normal))
+      );
+      guide_detail = vec4f(hit.estimate, hit.classification, hit.steps, hit.epsilon);
+    }
+    let view = -direction;
+    let albedo = material_albedo(hit.trap, hit.iterations);
+
+    let light_direction = sample_dome(&random_state);
+    let light_pdf = dome_pdf(light_direction);
+    let evaluation = evaluate_bsdf(normal, view, light_direction, albedo);
+    if (light_pdf > 0.0 && evaluation.pdf > 0.0) {
+      let shadow_origin = hit.position + normal * hit.epsilon * 5.0;
+      let blocked = march_ray(shadow_origin, light_direction, true).hit;
+      if (!blocked) {
+        let incoming = environment_radiance(light_direction);
+        let cosine = max(dot(normal, light_direction), 0.0);
+        let mis = power_heuristic(light_pdf, evaluation.pdf);
+        let direct = throughput * evaluation.value * incoming * (cosine * mis / light_pdf);
+        radiance = radiance + direct;
+        direct_aov = direct_aov + luminance(direct);
+        diffuse_aov = diffuse_aov + luminance(
+          throughput * evaluation.diffuse * incoming * (cosine * mis / light_pdf)
+        );
+        specular_aov = specular_aov + luminance(
+          throughput * evaluation.specular * incoming * (cosine * mis / light_pdf)
+        );
+      }
+    }
+
+    let sampled = sample_bsdf(normal, view, albedo, &random_state);
+    if (!(sampled.pdf > 0.0) || any(sampled.weight < vec3f(0.0))) {
+      break;
+    }
+    throughput = throughput * sampled.weight;
+    previous_pdf = sampled.pdf;
+    previous_specular = sampled.specular;
+    origin = hit.position + normal * hit.epsilon * 5.0;
+    direction = sampled.direction;
+
+    if (bounce >= 2u) {
+      let survive = clamp(max(throughput.x, max(throughput.y, throughput.z)), 0.08, 0.95);
+      if (random_float(&random_state) > survive) {
+        break;
+      }
+      throughput = throughput / survive;
+    }
   }
-  return vec3f(0.0);
+  return PathSample(
+    max(radiance, vec3f(0.0)),
+    direct_aov,
+    diffuse_aov,
+    specular_aov,
+    guide_primary,
+    guide_detail
+  );
 }
 
-fn shade_geometry(pixel: vec2u, record: vec4f) -> vec3f {
+fn shade_geometry(pixel: vec2u, record: vec4f, detail: vec4f) -> vec3f {
   if (record.x < 0.0) {
     return environment_radiance(camera_direction(pixel));
   }
-  let normal = orient_normal(decode_octahedral(bitcast<u32>(record.w)), camera_direction(pixel));
-  return analytic_surface(material_albedo(record.y, record.z), normal);
+  let direction = camera_direction(pixel);
+  let normal = orient_normal(decode_octahedral(bitcast<u32>(record.w)), direction);
+  let position = camera_origin() + direction * record.x;
+  return analytic_surface(
+    material_albedo(record.y, record.z),
+    normal,
+    -direction,
+    position,
+    max(detail.w, accepted_epsilon(record.x, false))
+  );
 }
 
-fn accumulate_indirect(pixel: vec2u, sample_index: u32) {
+fn heat_map(value: f32) -> vec3f {
+  let t = clamp(value, 0.0, 1.0);
+  return clamp(vec3f(
+    1.5 - abs(4.0 * t - 3.0),
+    1.5 - abs(4.0 * t - 2.0),
+    1.5 - abs(4.0 * t - 1.0)
+  ), vec3f(0.0), vec3f(1.0));
+}
+
+fn lab_color(pixel: vec2u, beauty: vec3f) -> vec3f {
   let dimensions = uniforms.local_resolution_sample_phase.xy;
   let index = pixel.y * dimensions.x + pixel.x;
-  let record = geometry[index];
-  if (record.x < 0.0) {
-    textureStore(display, pixel, vec4f(environment_radiance(camera_direction(pixel)), 1.0));
-    return;
+  let record = geometry[index * 2u];
+  let detail = geometry[index * 2u + 1u];
+  let accumulated = history[index];
+  let transport = transport_aov[index];
+  let view = uniforms.scene_flags.y;
+  if (view == 0u) { return beauty; }
+  if (view == 1u) {
+    return select(shade_geometry(pixel, record, detail), accumulated.xyz, accumulated.w > 0.0);
   }
-  let sample = trace_indirect(pixel, sample_index, record);
+  if (view == 2u) {
+    return select(vec3f(0.0), material_albedo(record.y, record.z), record.x >= 0.0);
+  }
+  if (view == 3u) {
+    return select(vec3f(0.0), decode_octahedral(bitcast<u32>(record.w)) * 0.5 + 0.5, record.x >= 0.0);
+  }
+  if (view == 4u) { return heat_map(1.0 - exp(-max(record.x, 0.0) * 0.35)); }
+  if (view == 5u) { return heat_map(clamp(-log2(max(detail.x, 1e-9)) / 24.0, 0.0, 1.0)); }
+  if (view == 6u) { return heat_map(record.z / max(f32(uniforms.limits.x), 1.0)); }
+  if (view == 7u) {
+    if (detail.y == 1.0) { return vec3f(0.18, 0.78, 0.42); }
+    if (detail.y == 2.0) { return vec3f(0.2, 0.55, 1.0); }
+    if (detail.y == 3.0) { return vec3f(0.95, 0.57, 0.15); }
+    return vec3f(0.42);
+  }
+  if (view == 8u) { return heat_map(detail.z / max(f32(uniforms.limits.y), 1.0)); }
+  if (view == 9u) { return heat_map(1.0 - exp(-transport.x)); }
+  if (view == 10u) { return vec3f(0.28, 0.72, 1.0) * (1.0 - exp(-transport.y)); }
+  if (view == 11u) { return vec3f(1.0, 0.66, 0.25) * (1.0 - exp(-transport.z)); }
+  if (view == 12u) { return heat_map(clamp(log2(1.0 + max(transport.w, 0.0)) / 8.0, 0.0, 1.0)); }
+  if (view == 13u) {
+    return select(vec3f(0.2, 0.74, 0.9), vec3f(0.96, 0.55, 0.2), uniforms.random.w != 0u);
+  }
+  return beauty;
+}
+
+fn write_display(pixel: vec2u, beauty: vec3f) {
+  textureStore(display, pixel, vec4f(lab_color(pixel, beauty), 1.0));
+}
+
+fn accumulate_path(pixel: vec2u, sample_index: u32) {
+  let dimensions = uniforms.local_resolution_sample_phase.xy;
+  let index = pixel.y * dimensions.x + pixel.x;
+  let sample = trace_path(pixel, sample_index);
   let previous = history[index];
-  // Derive N from the split 64-bit submission index. Unlike incrementing an
-  // f32 counter, this continues changing beyond 2^24 samples.
+  let previous_moments = moments[index];
+  let previous_transport = transport_aov[index];
   let next_count = max(
     1.0,
     f32(uniforms.random.y) * 4294967296.0 + f32(sample_index) + 1.0
   );
-  let mean = previous.xyz + (sample - previous.xyz) / max(next_count, 1.0);
+  let mean = previous.xyz + (sample.radiance - previous.xyz) / next_count;
+  let sample_luminance = luminance(sample.radiance);
+  let delta = sample_luminance - previous_moments.x;
+  let mean_luminance = previous_moments.x + delta / next_count;
+  let m2 = previous_moments.y + delta * (sample_luminance - mean_luminance);
+  let variance = m2 / max(next_count - 1.0, 1.0);
+  let aov_sample = vec3f(sample.direct, sample.diffuse, sample.specular);
+  let aov_mean = previous_transport.xyz + (aov_sample - previous_transport.xyz) / next_count;
   history[index] = vec4f(mean, next_count);
-  let analytic = shade_geometry(pixel, record);
-  let crevice = select(
-    0.0,
-    clamp(uniforms.lighting.z, 0.0, 0.5),
-    uniforms.limits.z > 1u
-  );
-  textureStore(display, pixel, vec4f((1.0 - crevice) * analytic + crevice * mean, 1.0));
+  moments[index] = vec4f(mean_luminance, m2, variance, 0.0);
+  transport_aov[index] = vec4f(aov_mean, variance);
+  geometry[index * 2u] = sample.guide_primary;
+  geometry[index * 2u + 1u] = sample.guide_detail;
+  write_display(pixel, mean);
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -606,13 +1049,21 @@ fn trace_flight(@builtin(global_invocation_id) id: vec3u) {
     return;
   }
   let hit = trace_primary(pixel);
+  let index = pixel.y * dimensions.x + pixel.x;
   if (!hit.hit) {
-    textureStore(display, pixel, vec4f(environment_radiance(camera_direction(pixel)), 1.0));
+    geometry[index * 2u] = vec4f(-1.0, 0.0, 0.0, 0.0);
+    geometry[index * 2u + 1u] = vec4f(hit.estimate, hit.classification, hit.steps, hit.epsilon);
+    write_display(pixel, environment_radiance(camera_direction(pixel)));
     return;
   }
-  let normal = orient_normal(surface_normal(hit.position, hit.epsilon), camera_direction(pixel));
+  let direction = camera_direction(pixel);
+  let normal = orient_normal(surface_normal(hit.position, hit.epsilon), direction);
   let albedo = material_albedo(hit.trap, hit.iterations);
-  textureStore(display, pixel, vec4f(analytic_surface(albedo, normal), 1.0));
+  let record = vec4f(hit.distance, hit.trap, hit.iterations, bitcast<f32>(encode_octahedral(normal)));
+  let detail = vec4f(hit.estimate, hit.classification, hit.steps, hit.epsilon);
+  geometry[index * 2u] = record;
+  geometry[index * 2u + 1u] = detail;
+  write_display(pixel, analytic_surface(albedo, normal, -direction, hit.position, hit.epsilon));
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -626,14 +1077,17 @@ fn trace_geometry(@builtin(global_invocation_id) id: vec3u) {
   let direction = camera_direction(pixel);
   let hit = trace_primary(pixel);
   if (!hit.hit) {
-    geometry[index] = vec4f(-1.0, 0.0, 0.0, 0.0);
-    textureStore(display, pixel, vec4f(environment_radiance(direction), 1.0));
+    geometry[index * 2u] = vec4f(-1.0, 0.0, 0.0, 0.0);
+    geometry[index * 2u + 1u] = vec4f(hit.estimate, hit.classification, hit.steps, hit.epsilon);
+    write_display(pixel, environment_radiance(direction));
     return;
   }
   let normal = orient_normal(surface_normal(hit.position, hit.epsilon), direction);
   let record = vec4f(hit.distance, hit.trap, hit.iterations, bitcast<f32>(encode_octahedral(normal)));
-  geometry[index] = record;
-  textureStore(display, pixel, vec4f(shade_geometry(pixel, record), 1.0));
+  let detail = vec4f(hit.estimate, hit.classification, hit.steps, hit.epsilon);
+  geometry[index * 2u] = record;
+  geometry[index * 2u + 1u] = detail;
+  write_display(pixel, shade_geometry(pixel, record, detail));
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -645,7 +1099,7 @@ fn trace_progressive(@builtin(global_invocation_id) id: vec3u) {
   if (any(pixel >= dimensions)) {
     return;
   }
-  accumulate_indirect(pixel, uniforms.local_resolution_sample_phase.z);
+  accumulate_path(pixel, uniforms.local_resolution_sample_phase.z);
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -656,7 +1110,11 @@ fn shade_cached_geometry(@builtin(global_invocation_id) id: vec3u) {
     return;
   }
   let index = pixel.y * dimensions.x + pixel.x;
-  textureStore(display, pixel, vec4f(shade_geometry(pixel, geometry[index]), 1.0));
+  let record = geometry[index * 2u];
+  let detail = geometry[index * 2u + 1u];
+  let accumulated = history[index];
+  let beauty = select(shade_geometry(pixel, record, detail), accumulated.xyz, accumulated.w > 0.0);
+  write_display(pixel, beauty);
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -671,8 +1129,61 @@ fn trace_offline(@builtin(global_invocation_id) id: vec3u) {
     if (index >= batch) {
       break;
     }
-    accumulate_indirect(pixel, uniforms.local_resolution_sample_phase.z + index);
+    accumulate_path(pixel, uniforms.local_resolution_sample_phase.z + index);
   }
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn denoise_display(@builtin(global_invocation_id) id: vec3u) {
+  let pixel = id.xy;
+  let dimensions = uniforms.local_resolution_sample_phase.xy;
+  if (any(pixel >= dimensions)) {
+    return;
+  }
+  let center_index = pixel.y * dimensions.x + pixel.x;
+  let center_history = history[center_index];
+  let center_record = geometry[center_index * 2u];
+  if (uniforms.scene_flags.y != 0u || uniforms.scene_flags.w == 0u || center_history.w < 2.0) {
+    let detail = geometry[center_index * 2u + 1u];
+    let fallback = select(
+      shade_geometry(pixel, center_record, detail),
+      center_history.xyz,
+      center_history.w > 0.0
+    );
+    write_display(pixel, fallback);
+    return;
+  }
+  if (center_record.x < 0.0) {
+    write_display(pixel, center_history.xyz);
+    return;
+  }
+  let center_normal = decode_octahedral(bitcast<u32>(center_record.w));
+  let automatic_strength = uniforms.material.w / (1.0 + sqrt(center_history.w) * 0.055);
+  var filtered = vec3f(0.0);
+  var total_weight = 0.0;
+  for (var offset_y = -2; offset_y <= 2; offset_y = offset_y + 1) {
+    for (var offset_x = -2; offset_x <= 2; offset_x = offset_x + 1) {
+      let coordinate = vec2i(pixel) + vec2i(offset_x, offset_y);
+      if (any(coordinate < vec2i(0)) || any(coordinate >= vec2i(dimensions))) {
+        continue;
+      }
+      let neighbor_index = u32(coordinate.y) * dimensions.x + u32(coordinate.x);
+      let neighbor_record = geometry[neighbor_index * 2u];
+      if (neighbor_record.x < 0.0) {
+        continue;
+      }
+      let neighbor_normal = decode_octahedral(bitcast<u32>(neighbor_record.w));
+      let spatial = exp(-0.5 * f32(offset_x * offset_x + offset_y * offset_y));
+      let depth_weight = exp(-abs(neighbor_record.x - center_record.x) /
+        max(0.015 * max(center_record.x, 0.2), 1e-5));
+      let normal_weight = pow(max(dot(center_normal, neighbor_normal), 0.0), 32.0);
+      let weight = spatial * depth_weight * normal_weight;
+      filtered = filtered + history[neighbor_index].xyz * weight;
+      total_weight = total_weight + weight;
+    }
+  }
+  filtered = filtered / max(total_weight, 1e-6);
+  write_display(pixel, mix(center_history.xyz, filtered, automatic_strength));
 }
 
 @compute @workgroup_size(8, 8, 1)
