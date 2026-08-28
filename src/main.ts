@@ -665,13 +665,23 @@ function createRequestedCameraPath(request: AnimationStudioRenderRequest): Camer
   }
 
   const state = store.state;
+  const resolution = getOfflineResolution(request.resolution);
+  const offlineMinimumLog2Distance = Math.max(
+    MIN_LOG2_DISTANCE,
+    Math.min(Math.log2(50), Math.log2(minimumResolvableDistance({
+      pivot: state.camera.pivot,
+      fovDegrees: state.settings.fovDegrees,
+      renderHeight: resolution.height,
+      deepAvailable: renderer?.supportsDeepPrecision ?? false,
+    }))),
+  );
   switch (request.shot) {
     case 'zoom':
       return createZoomShot({
         camera: state.camera,
         durationSeconds: request.durationSeconds,
         endLog2Distance: Math.max(
-          dollyMinimumLog2Distance,
+          offlineMinimumLog2Distance,
           Math.min(Math.log2(50), state.camera.log2Distance - request.amount),
         ),
       });
@@ -682,7 +692,6 @@ function createRequestedCameraPath(request: AnimationStudioRenderRequest): Camer
         yawDegrees: request.amount,
       });
     case 'pan': {
-      const resolution = getOfflineResolution(request.resolution);
       const pose = getCameraPose(state.camera);
       const viewWidth =
         2

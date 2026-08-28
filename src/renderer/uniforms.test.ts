@@ -243,6 +243,8 @@ describe('renderer helpers', () => {
     const [width, height] = fitRenderSize(5_000, 3_000);
     expect(width * height).toBeLessThanOrEqual(MAX_RENDER_PIXELS);
     expect(width / height).toBeCloseTo(5 / 3, 2);
+    expect(fitRenderSize(10, 10, Number.NaN)).toEqual([10, 10]);
+    expect(fitRenderSize(10, 10, -1)).toEqual([1, 1]);
   });
 
   it('converts six-digit palette colors to normalized RGB', () => {

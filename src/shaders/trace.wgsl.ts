@@ -490,7 +490,7 @@ fn environment_radiance(direction: vec3f) -> vec3f {
   let dome_axis = -forward;
   let dome = select(0.0, uniforms.lighting.x, dot(direction, dome_axis) > 0.0);
   let vertical = 0.2 + 0.8 * clamp(direction.z * 0.5 + 0.5, 0.0, 1.0);
-  let background = mix(vec3f(0.018, 0.024, 0.032), vec3f(0.14, 0.17, 0.19), vertical) * uniforms.lighting.y;
+  let background = mix(vec3f(0.025), vec3f(0.16), vertical) * uniforms.lighting.y;
   return vec3f(dome) + background;
 }
 
@@ -557,13 +557,6 @@ fn trace_indirect(pixel: vec2u, sample_index: u32, record: vec4f) -> vec3f {
     var next_normal = surface_normal(hit.position, hit.epsilon);
     next_normal = orient_normal(next_normal, direction);
     throughput = throughput * material_albedo(hit.trap, hit.iterations);
-    if (bounce >= 2u) {
-      let survival = clamp(max(throughput.x, max(throughput.y, throughput.z)), 0.1, 0.95);
-      if (random_float(&random_state) > survival) {
-        return vec3f(0.0);
-      }
-      throughput = throughput / survival;
-    }
     origin = hit.position + next_normal * hit.epsilon * 4.0;
     direction = sample_cosine_hemisphere(next_normal, &random_state);
   }
@@ -588,8 +581,12 @@ fn accumulate_indirect(pixel: vec2u, sample_index: u32) {
   }
   let sample = trace_indirect(pixel, sample_index, record);
   let previous = history[index];
-  let previous_count = max(previous.w, 0.0);
-  let next_count = min(previous_count + 1.0, 16777216.0);
+  // Derive N from the split 64-bit submission index. Unlike incrementing an
+  // f32 counter, this continues changing beyond 2^24 samples.
+  let next_count = max(
+    1.0,
+    f32(uniforms.random.y) * 4294967296.0 + f32(sample_index) + 1.0
+  );
   let mean = previous.xyz + (sample - previous.xyz) / max(next_count, 1.0);
   history[index] = vec4f(mean, next_count);
   let analytic = shade_geometry(pixel, record);

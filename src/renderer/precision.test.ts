@@ -29,6 +29,7 @@ describe('precision policy', () => {
     }
     expect(splitFloat64(Number.POSITIVE_INFINITY)).toEqual([0, 0]);
     expect(splitFloat64(Number.NaN)).toEqual([0, 0]);
+    expect(splitFloat64(Number.MAX_VALUE).every(Number.isFinite)).toBe(true);
   });
 
   it('selects f32, deep, and limit tiers monotonically', () => {
@@ -48,7 +49,7 @@ describe('precision policy', () => {
     const policy = computePrecisionPolicy({
       pivot: [1, 0, 0],
       distance: 1e-3,
-      fovDegrees: 42,
+      fovDegrees: Number.NaN,
       renderHeight: 1440,
       deepAvailable: false,
     });
@@ -90,6 +91,7 @@ describe('precision policy', () => {
     expect(policy.pixelWorldSize).toBeGreaterThan(0);
     expect(policy.precisionFloorLocal).toBeGreaterThan(0);
     expect(policy.magnification).toBe(3.4);
+    expect(policy.pixelWorldSize).toBeCloseTo(2 * Math.tan((42 * Math.PI) / 360));
   });
 
   it('uses the expected spacing around unit scale', () => {
