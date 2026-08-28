@@ -56,6 +56,8 @@ interface AnimationStudioElements {
   record: HTMLButtonElement;
   stop: HTMLButtonElement;
   recordingStatus: HTMLElement;
+  speed: HTMLInputElement;
+  speedValue: HTMLOutputElement;
   source: HTMLSelectElement;
   recordedOption: HTMLOptionElement;
   proceduralFields: HTMLElement;
@@ -306,7 +308,26 @@ function createAnimationStudio(): AnimationStudioElements {
   const recordingStatus = element('span', 'animation-studio__status', 'No recorded path');
   recordingStatus.setAttribute('role', 'status');
   recordingActions.append(record, stop);
-  recording.append(recordingActions, recordingStatus);
+  const speed = element('input') as HTMLInputElement;
+  speed.type = 'range';
+  speed.min = '0.25';
+  speed.max = '2';
+  speed.step = '0.05';
+  speed.value = '1';
+  speed.id = 'cinematic-master-speed';
+  const speedValue = element('output', 'control__value', '1.00×') as HTMLOutputElement;
+  speedValue.htmlFor.add(speed.id);
+  const speedHeading = element('div', 'control__heading');
+  const speedLabel = element('label', 'control__label', 'Drone master speed');
+  speedLabel.htmlFor = speed.id;
+  speedHeading.append(speedLabel, speedValue);
+  const speedControl = element('div', 'control');
+  speedControl.append(
+    speedHeading,
+    speed,
+    element('p', 'control__help', 'Scales cinematic translation, rotation, and wheel magnification together.'),
+  );
+  recording.append(recordingActions, recordingStatus, speedControl);
 
   const setup = element('section', 'animation-studio__group');
   setup.append(element('h4', 'animation-studio__heading', 'Shot setup'));
@@ -417,6 +438,8 @@ function createAnimationStudio(): AnimationStudioElements {
     record,
     stop,
     recordingStatus,
+    speed,
+    speedValue,
     source,
     recordedOption,
     proceduralFields,
@@ -983,6 +1006,8 @@ export function createExhibitUI(options: CreateExhibitUIOptions): ExhibitUI {
     const busy = rendering || renderRequestPending;
     const recordedSelected = animationStudio.source.value === 'recorded';
     const recordedReady = recordingState.status === 'ready';
+    const recordingActive = recordingState.status === 'recording'
+      || recordingState.status === 'settling';
 
     animationStudio.container.setAttribute('aria-busy', String(busy));
     animationStudio.record.disabled =
@@ -1007,6 +1032,11 @@ export function createExhibitUI(options: CreateExhibitUIOptions): ExhibitUI {
       || busy
       || (recordedSelected && !recordedReady);
     animationStudio.cancel.disabled = !callbacks.onCancelAnimation || !rendering;
+    resetCameraButton.disabled = recordingActive || !callbacks.onResetCamera;
+    presetButtons.forEach((presetButton) => {
+      presetButton.disabled = recordingActive || !callbacks.onPresetSelect;
+    });
+    resetPresetButton.disabled = recordingActive || !callbacks.onResetPreset;
   }
 
   function setCameraFrozen(frozen: boolean): void {
@@ -1287,6 +1317,18 @@ export function createExhibitUI(options: CreateExhibitUIOptions): ExhibitUI {
     listenerOptions,
   );
   animationStudio.source.addEventListener('change', updateAnimationControls, listenerOptions);
+  animationStudio.speed.addEventListener(
+    'input',
+    () => {
+      const speed = animationStudio.speed.valueAsNumber;
+      if (!Number.isFinite(speed)) {
+        return;
+      }
+      setText(animationStudio.speedValue, `${speed.toFixed(2)}\u00d7`);
+      callbacks.onCinematicSpeedChange?.(speed);
+    },
+    listenerOptions,
+  );
   animationStudio.shot.addEventListener(
     'change',
     () => updateShotAmount(true),

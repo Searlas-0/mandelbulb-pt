@@ -6,6 +6,8 @@ import {
   CameraController,
   centerRayPoint,
   getCameraPose,
+  exactVec3FromNumber,
+  legacyCameraToV2,
   MIN_LOG2_DISTANCE,
   numberToDyadic,
   proximitySpeedScale,
@@ -16,12 +18,16 @@ import {
   type CameraScaleGesture,
 } from './camera';
 import {
-  CameraPathRecorder,
+  AppliedCameraPathRecorderV2,
+  cameraPathV2ToV1,
   createOrbitShot,
   createPanShot,
   createZoomShot,
   MAX_CAMERA_PATH_DURATION_SECONDS,
+  MAX_CAMERA_PATH_SETTLING_SECONDS,
+  type CameraPathSceneSnapshotV2,
   type CameraPathV1,
+  type CameraPathV2,
 } from './animation';
 import {
   encodeCameraPathToWebM,
@@ -40,6 +46,7 @@ import {
   stepFlightRenderScale,
   type FlightRenderScale,
   type CameraState,
+  type ApplicationState,
   type PresetId,
   type RenderResolution,
   type Telemetry,
@@ -87,12 +94,14 @@ let latestSurfacePlane: {
   normal: [number, number, number];
 } | null = null;
 let dollyMinimumLog2Distance = MIN_LOG2_DISTANCE;
-let cameraPathRecorder: CameraPathRecorder | null = null;
+let cameraPathRecorder: AppliedCameraPathRecorderV2 | null = null;
 let cameraPathRecordingStartedAt = 0;
 let cameraPathRecordingTimer: number | null = null;
 let cameraPathKeyframeCount = 0;
-let cameraPathLastTime = 0;
-let recordedCameraPath: CameraPathV1 | null = null;
+let cameraPathSettlingStartedAt = 0;
+let cameraPathSettledFrames = 0;
+let recordedCameraPath: CameraPathV2 | null = null;
+let recordedApplicationState: ApplicationState | null = null;
 let animationAbortController: AbortController | null = null;
 let animationProgressSnapshot: WebMEncodingProgress | null = null;
 const idleWaiters = new Set<() => void>();
@@ -171,6 +180,9 @@ const ui = createExhibitUI({
     onSaveImage: saveCurrentImage,
     onStartRecording: startCameraPathRecording,
     onStopRecording: stopCameraPathRecording,
+    onCinematicSpeedChange(speed): void {
+      cameraController.setCinematicMasterSpeed(speed);
+    },
     onRenderAnimation: renderAnimation,
     onCancelAnimation: cancelAnimation,
     onInteractionEnd: scheduleFrame,
@@ -773,9 +785,16 @@ function startCameraPathRecording(): void {
   }
 
   recordedCameraPath = null;
-  cameraPathRecorder = new CameraPathRecorder(store.state.camera);
+  recordedApplicationState = store.state;
+  const initialCamera = currentAppliedCameraV2();
+  cameraPathRecorder = new AppliedCameraPathRecorderV2(
+    initialCamera,
+    createRecordedSceneSnapshot(),
+  );
+  cameraController.setControlProfile('cinematic-recording');
   cameraPathRecordingStartedAt = performance.now();
-  cameraPathLastTime = 0;
+  cameraPathSettlingStartedAt = 0;
+  cameraPathSettledFrames = 0;
   cameraPathKeyframeCount = 1;
   ui.setRecordingState({
     status: 'recording',
@@ -797,22 +816,55 @@ function sampleCameraPathRecording(): void {
     MAX_CAMERA_PATH_DURATION_SECONDS,
     Math.max(0, (performance.now() - cameraPathRecordingStartedAt) / 1_000),
   );
-  if (elapsed > cameraPathLastTime + 1e-6) {
-    recorder.record(elapsed, store.state.camera);
-    cameraPathLastTime = elapsed;
-    cameraPathKeyframeCount += 1;
+  const recorded = recorder.recordAppliedPose(currentAppliedCameraV2());
+  if (recorded) {
+    cameraPathKeyframeCount = recorder.frameCount;
   }
   ui.setRecordingState({
-    status: 'recording',
+    status: recorder.isSettling ? 'settling' : 'recording',
     durationSeconds: elapsed,
     keyframeCount: cameraPathKeyframeCount,
   });
-  if (elapsed >= MAX_CAMERA_PATH_DURATION_SECONDS) {
-    stopCameraPathRecording();
+  if (!recorder.isSettling && elapsed >= MAX_CAMERA_PATH_DURATION_SECONDS - MAX_CAMERA_PATH_SETTLING_SECONDS) {
+    beginCameraPathSettling();
+  }
+  if (recorder.isSettling) {
+    cameraPathSettledFrames = cameraController.isCinematicSettled
+      ? cameraPathSettledFrames + 1
+      : 0;
+    const settlingElapsed = (performance.now() - cameraPathSettlingStartedAt) / 1_000;
+    if (
+      cameraPathSettledFrames >= 3
+      || settlingElapsed >= MAX_CAMERA_PATH_SETTLING_SECONDS
+      || recorder.settlingComplete
+      || recorder.isFull
+    ) {
+      finalizeCameraPathRecording();
+    }
   }
 }
 
 function stopCameraPathRecording(): void {
+  beginCameraPathSettling();
+}
+
+function beginCameraPathSettling(): void {
+  const recorder = cameraPathRecorder;
+  if (recorder === null || recorder.isSettling) {
+    return;
+  }
+  recorder.beginSettling();
+  cameraController.beginCinematicSettling();
+  cameraPathSettlingStartedAt = performance.now();
+  cameraPathSettledFrames = 0;
+  ui.setRecordingState({
+    status: 'settling',
+    durationSeconds: Math.max(0, (performance.now() - cameraPathRecordingStartedAt) / 1_000),
+    keyframeCount: recorder.frameCount,
+  });
+}
+
+function finalizeCameraPathRecording(): void {
   if (cameraPathRecordingTimer !== null) {
     window.clearInterval(cameraPathRecordingTimer);
     cameraPathRecordingTimer = null;
@@ -821,23 +873,43 @@ function stopCameraPathRecording(): void {
   if (recorder === null) {
     return;
   }
-
-  const elapsed = Math.min(
-    MAX_CAMERA_PATH_DURATION_SECONDS,
-    Math.max(0, (performance.now() - cameraPathRecordingStartedAt) / 1_000),
-  );
-  if (elapsed > cameraPathLastTime + 1e-6) {
-    recorder.record(elapsed, store.state.camera);
-    cameraPathLastTime = elapsed;
-    cameraPathKeyframeCount += 1;
-  }
-  recordedCameraPath = recorder.finish(elapsed);
+  recordedCameraPath = recorder.finish();
   cameraPathRecorder = null;
+  cameraController.setControlProfile('explorer');
   ui.setRecordingState({
     status: 'ready',
     durationSeconds: recordedCameraPath.durationSeconds,
-    keyframeCount: recordedCameraPath.keyframes.length,
+    keyframeCount: recordedCameraPath.frames.length,
   });
+}
+
+function currentAppliedCameraV2(): ReturnType<typeof legacyCameraToV2> {
+  const state = store.state;
+  return {
+    ...legacyCameraToV2(state.camera),
+    explorerScale: { ...state.scene.explorerScale },
+  };
+}
+
+function createRecordedSceneSnapshot(): CameraPathSceneSnapshotV2 {
+  const state = store.state;
+  const parameters = JSON.parse(JSON.stringify({
+    settings: state.settings,
+    scene: state.scene,
+  })) as CameraPathSceneSnapshotV2['parameters'];
+  return {
+    kind: state.scene.kind,
+    parameters,
+    wheelBehavior: state.scene.wheelBehavior,
+    chart: {
+      origin: exactVec3FromNumber(
+        state.scene.kind === 'mandelbrot-landscape'
+          ? state.scene.landscape.focusWorld
+          : state.camera.pivot,
+      ),
+      scale: { ...state.scene.focusScale },
+    },
+  };
 }
 
 function createRequestedCameraPath(request: AnimationStudioRenderRequest): CameraPathV1 {
@@ -845,7 +917,7 @@ function createRequestedCameraPath(request: AnimationStudioRenderRequest): Camer
     if (recordedCameraPath === null) {
       throw new Error('Record a camera path before selecting the recorded source.');
     }
-    return recordedCameraPath;
+    return cameraPathV2ToV1(recordedCameraPath);
   }
 
   const state = store.state;
@@ -904,7 +976,9 @@ async function renderAnimation(request: AnimationStudioRenderRequest): Promise<v
   }
 
   const cameraPath = createRequestedCameraPath(request);
-  const snapshot = store.state;
+  const snapshot = request.source === 'recorded' && recordedApplicationState !== null
+    ? recordedApplicationState
+    : store.state;
   const previousFrozen = cameraController.isFrozen;
   const controller = new AbortController();
   animationAbortController = controller;

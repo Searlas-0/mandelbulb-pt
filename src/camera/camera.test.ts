@@ -352,4 +352,43 @@ describe('CameraController interaction policy', () => {
     expect(preventDefault).toHaveBeenCalledOnce();
     controller.dispose();
   });
+
+  it('turns recording mouse spikes into capped cinematic motion and a smooth coast', () => {
+    const fakeDocument = Object.assign(new FakeEventTarget(), {
+      pointerLockElement: null as unknown,
+      exitPointerLock: vi.fn(),
+    });
+    const fakeWindow = new FakeEventTarget();
+    const element = Object.assign(new FakeEventTarget(), {
+      clientHeight: 800,
+      requestPointerLock: vi.fn(),
+      setPointerCapture: vi.fn(),
+      hasPointerCapture: vi.fn(() => false),
+      releasePointerCapture: vi.fn(),
+    });
+    fakeDocument.pointerLockElement = element;
+    vi.stubGlobal('document', fakeDocument);
+    vi.stubGlobal('window', fakeWindow);
+
+    const initial = createOrbitCamera({ yawDegrees: 0, pitchDegrees: 0, distance: 4 });
+    const controller = new CameraController(element as unknown as HTMLElement, {
+      initialState: initial,
+      onChange: vi.fn(),
+      enableGamepad: false,
+    });
+    controller.setControlProfile('cinematic-recording');
+    fakeDocument.dispatch('mousemove', { movementX: 100, movementY: 0 });
+
+    expect(controller.state).toEqual(initial);
+    controller.update(1 / 60);
+    expect(controller.state.yawDegrees).toBeLessThan(0);
+    expect(controller.state.yawDegrees).toBeGreaterThan(-0.5);
+
+    controller.beginCinematicSettling();
+    for (let step = 0; step < 900 && !controller.isCinematicSettled; step += 1) {
+      controller.update(1 / 120);
+    }
+    expect(controller.isCinematicSettled).toBe(true);
+    controller.dispose();
+  });
 });

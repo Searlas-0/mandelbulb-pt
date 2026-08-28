@@ -71,6 +71,7 @@ export interface ExhibitUICallbacks {
   onSaveImage?: () => void | Promise<void>;
   onStartRecording?: () => void | Promise<void>;
   onStopRecording?: () => void | Promise<void>;
+  onCinematicSpeedChange?: (speed: number) => void;
   onRenderAnimation?: (request: AnimationStudioRenderRequest) => void | Promise<void>;
   onCancelAnimation?: () => void;
   onInteractionStart?: () => void;

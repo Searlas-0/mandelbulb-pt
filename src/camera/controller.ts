@@ -30,6 +30,8 @@ export type CameraChangeKind =
   | 'move'
   | 'reset';
 
+export type CameraControlProfile = 'explorer' | 'cinematic-recording';
+
 export interface GamepadButtonLike {
   readonly value: number;
   readonly pressed?: boolean;
@@ -83,6 +85,7 @@ export interface CameraControllerOptions extends LogDollyBounds {
   enablePointerLock?: boolean;
   enableGamepad?: boolean;
   getGamepads?: () => readonly (GamepadLike | null)[];
+  cinematicMasterSpeed?: number;
 }
 
 export interface CameraMovementConstraintContext {
@@ -285,6 +288,16 @@ export class CameraController {
   private pendingCenterPick: CenterSurfacePick | null = null;
   private smoothedGamepadInput = emptyGamepadCameraInput();
   private gamepadFreezeButtonDown = false;
+  private controlProfile: CameraControlProfile = 'explorer';
+  private cinematicMasterSpeed: number;
+  private cinematicMove: CameraMovement = { right: 0, forward: 0, up: 0 };
+  private cinematicYawVelocity = 0;
+  private cinematicPitchVelocity = 0;
+  private cinematicScaleVelocity = 0;
+  private cinematicPendingYaw = 0;
+  private cinematicPendingPitch = 0;
+  private cinematicPendingScale = 0;
+  private cinematicAcceptingInput = true;
   private frozen = false;
   private disposed = false;
 
@@ -320,6 +333,7 @@ export class CameraController {
       }
       return navigator.getGamepads();
     });
+    this.cinematicMasterSpeed = finiteClamped(options.cinematicMasterSpeed ?? 1, 0.1, 3);
     this.dollyBounds = {
       minLog2Distance: options.minLog2Distance,
       maxLog2Distance: options.maxLog2Distance,
@@ -341,6 +355,47 @@ export class CameraController {
 
   get scaleBehavior(): WheelScaleBehavior {
     return this.wheelScaleBehavior;
+  }
+
+  get activeControlProfile(): CameraControlProfile {
+    return this.controlProfile;
+  }
+
+  get isCinematicSettled(): boolean {
+    return (
+      Math.abs(this.cinematicYawVelocity) < 0.05
+      && Math.abs(this.cinematicPitchVelocity) < 0.05
+      && Math.abs(this.cinematicScaleVelocity) < 0.001
+      && Math.hypot(
+        this.cinematicMove.right,
+        this.cinematicMove.forward,
+        this.cinematicMove.up,
+      ) < 0.001
+      && Math.abs(this.cinematicPendingYaw) < 0.01
+      && Math.abs(this.cinematicPendingPitch) < 0.01
+      && Math.abs(this.cinematicPendingScale) < 0.001
+    );
+  }
+
+  setControlProfile(profile: CameraControlProfile): void {
+    if (this.controlProfile === profile) {
+      return;
+    }
+    this.controlProfile = profile;
+    this.resetCinematicMotion();
+    this.cinematicAcceptingInput = true;
+  }
+
+  setCinematicMasterSpeed(value: number): void {
+    this.cinematicMasterSpeed = finiteClamped(value, 0.1, 3);
+  }
+
+  beginCinematicSettling(): void {
+    this.pressedKeys.clear();
+    this.cinematicPendingYaw = 0;
+    this.cinematicPendingPitch = 0;
+    this.cinematicPendingScale = 0;
+    this.cinematicAcceptingInput = false;
   }
 
   setWheelScaleBehavior(behavior: WheelScaleBehavior): void {
@@ -471,6 +526,10 @@ export class CameraController {
       return false;
     }
 
+    if (this.controlProfile === 'cinematic-recording') {
+      return this.updateCinematic(duration, rawGamepadInput);
+    }
+
     this.smoothedGamepadInput = smoothGamepadCameraInput(
       this.smoothedGamepadInput,
       rawGamepadInput,
@@ -550,6 +609,106 @@ export class CameraController {
     return true;
   }
 
+  private updateCinematic(duration: number, gamepad: GamepadCameraInput): boolean {
+    const keyboard = cameraMovementFromKeys(this.pressedKeys);
+    const movementTarget: CameraMovement = {
+      right: finiteClamped(keyboard.right + gamepad.right, -1, 1),
+      forward: finiteClamped(keyboard.forward + gamepad.forward, -1, 1),
+      up: finiteClamped(keyboard.up + gamepad.up, -1, 1),
+    };
+    this.cinematicMove = {
+      right: cinematicServo(this.cinematicMove.right, movementTarget.right, duration),
+      forward: cinematicServo(this.cinematicMove.forward, movementTarget.forward, duration),
+      up: cinematicServo(this.cinematicMove.up, movementTarget.up, duration),
+    };
+
+    const yawTarget = finiteClamped(
+      this.cinematicPendingYaw / 0.4 - gamepad.lookX * 30,
+      -30,
+      30,
+    );
+    const pitchTarget = finiteClamped(
+      this.cinematicPendingPitch / 0.4 + gamepad.lookY * 20,
+      -20,
+      20,
+    );
+    const scaleTarget = finiteClamped(
+      this.cinematicPendingScale / 0.4 + gamepad.dolly * 0.75,
+      -0.75,
+      0.75,
+    );
+    this.cinematicYawVelocity = cinematicServo(
+      this.cinematicYawVelocity,
+      yawTarget,
+      duration,
+    );
+    this.cinematicPitchVelocity = cinematicServo(
+      this.cinematicPitchVelocity,
+      pitchTarget,
+      duration,
+    );
+    this.cinematicScaleVelocity = cinematicServo(
+      this.cinematicScaleVelocity,
+      scaleTarget,
+      duration,
+    );
+
+    const yawDelta = this.cinematicYawVelocity * duration * this.cinematicMasterSpeed;
+    const pitchDelta = this.cinematicPitchVelocity * duration * this.cinematicMasterSpeed;
+    this.cinematicPendingYaw = consumeLag(this.cinematicPendingYaw, yawDelta);
+    this.cinematicPendingPitch = consumeLag(this.cinematicPendingPitch, pitchDelta);
+    let next = lookCamera(this.camera, yawDelta, pitchDelta);
+    let kind: CameraChangeKind | null = cameraStatesEqual(next, this.camera) ? null : 'look';
+
+    const scaleDelta = this.cinematicScaleVelocity * duration * this.cinematicMasterSpeed;
+    let scaleGestureEmitted = false;
+    if (Math.abs(scaleDelta) > 1e-7) {
+      this.emitScaleGesture(scaleDelta, 'gamepad');
+      this.cinematicPendingScale = consumeLag(this.cinematicPendingScale, scaleDelta);
+      this.pendingCenterPick = null;
+      scaleGestureEmitted = true;
+    }
+
+    const hasMovement = Math.hypot(
+      this.cinematicMove.right,
+      this.cinematicMove.forward,
+      this.cinematicMove.up,
+    ) > 1e-5;
+    if (hasMovement) {
+      const boosted = gamepad.boost
+        || this.pressedKeys.has('ShiftLeft')
+        || this.pressedKeys.has('ShiftRight');
+      const requested = translateCamera(
+        next,
+        this.cinematicMove,
+        duration,
+        this.cinematicMasterSpeed * (boosted ? 1.5 : 1),
+      );
+      next = this.constrainMovement?.(
+        next,
+        requested,
+        {
+          movement: this.cinematicMove,
+          deltaSeconds: duration,
+          speedMultiplier: this.cinematicMasterSpeed * (boosted ? 1.5 : 1),
+        },
+      ) ?? requested;
+      kind = 'move';
+    }
+
+    const changed = !cameraStatesEqual(next, this.camera);
+    if (changed) {
+      this.camera = next;
+      this.pendingCenterPick = null;
+      this.emitChange(kind ?? 'look');
+    }
+    if (changed || scaleGestureEmitted || !this.isCinematicSettled) {
+      this.onInteraction();
+      return true;
+    }
+    return false;
+  }
+
   dispose(): void {
     if (this.disposed) {
       return;
@@ -598,6 +757,16 @@ export class CameraController {
       this.element.releasePointerCapture(this.pointerId);
     }
     this.pointerId = null;
+  }
+
+  private resetCinematicMotion(): void {
+    this.cinematicMove = { right: 0, forward: 0, up: 0 };
+    this.cinematicYawVelocity = 0;
+    this.cinematicPitchVelocity = 0;
+    this.cinematicScaleVelocity = 0;
+    this.cinematicPendingYaw = 0;
+    this.cinematicPendingPitch = 0;
+    this.cinematicPendingScale = 0;
   }
 
   private emitChange(kind: CameraChangeKind): void {
@@ -666,6 +835,24 @@ export class CameraController {
       return;
     }
 
+    if (this.controlProfile === 'cinematic-recording') {
+      if (this.cinematicAcceptingInput && this.dragMode === 'orbit') {
+        this.cinematicPendingYaw = finiteClamped(
+          this.cinematicPendingYaw - deltaX * this.orbitDegreesPerPixel,
+          -60,
+          60,
+        );
+        this.cinematicPendingPitch = finiteClamped(
+          this.cinematicPendingPitch + deltaY * this.orbitDegreesPerPixel,
+          -30,
+          30,
+        );
+        this.onInteraction();
+      }
+      event.preventDefault();
+      return;
+    }
+
     if (this.dragMode === 'orbit') {
       this.camera = orbitCamera(
         this.camera,
@@ -705,6 +892,24 @@ export class CameraController {
       return;
     }
 
+    if (this.controlProfile === 'cinematic-recording') {
+      if (!this.cinematicAcceptingInput) {
+        return;
+      }
+      this.cinematicPendingYaw = finiteClamped(
+        this.cinematicPendingYaw - event.movementX * this.lookDegreesPerPixel,
+        -60,
+        60,
+      );
+      this.cinematicPendingPitch = finiteClamped(
+        this.cinematicPendingPitch + event.movementY * this.lookDegreesPerPixel,
+        -30,
+        30,
+      );
+      this.onInteraction();
+      return;
+    }
+
     const next = lookCamera(
       this.camera,
       -event.movementX * this.lookDegreesPerPixel,
@@ -738,6 +943,20 @@ export class CameraController {
           this.wheelPixelsPerOctave,
         )
       : event.deltaY * this.dollySensitivity;
+    if (this.controlProfile === 'cinematic-recording') {
+      if (!this.cinematicAcceptingInput) {
+        event.preventDefault();
+        return;
+      }
+      this.cinematicPendingScale = finiteClamped(
+        this.cinematicPendingScale + deltaLog2,
+        -2,
+        2,
+      );
+      this.onInteraction();
+      event.preventDefault();
+      return;
+    }
     let next = this.camera;
 
     if (this.onScaleGesture !== null) {
@@ -781,6 +1000,11 @@ export class CameraController {
       return;
     }
 
+    if (this.controlProfile === 'cinematic-recording' && !this.cinematicAcceptingInput) {
+      event.preventDefault();
+      return;
+    }
+
     if (event.code === 'KeyR' && !event.repeat) {
       this.onInteraction();
       this.reset();
@@ -802,4 +1026,22 @@ export class CameraController {
   private readonly handleWindowBlur = (): void => {
     this.clearTransientInput();
   };
+}
+
+function cinematicServo(previous: number, target: number, deltaSeconds: number): number {
+  const releasing = Math.abs(target) < Math.abs(previous)
+    || (target !== 0 && Math.sign(target) !== Math.sign(previous));
+  const timeToNinetyPercent = releasing ? 0.8 : 0.4;
+  const alpha = 1 - Math.exp(
+    -Math.log(10) * Math.max(0, deltaSeconds) / timeToNinetyPercent,
+  );
+  const next = previous + (target - previous) * alpha;
+  return Math.abs(next) < 1e-6 && target === 0 ? 0 : next;
+}
+
+function consumeLag(lag: number, applied: number): number {
+  if (lag === 0 || Math.sign(lag) !== Math.sign(applied)) {
+    return lag;
+  }
+  return Math.abs(applied) >= Math.abs(lag) ? 0 : lag - applied;
 }
