@@ -156,7 +156,10 @@ export function createTraceUniformData(
   const sceneScale = Math.max(2 ** -120, Math.min(2 ** 120, focusScaleApproximate));
   const worldScale = pose.distance * sceneScale;
   const landscape = request.scene.landscape;
-  const landscapeCoordinateLog2 = request.camera.log2Distance
+  const exactViewLog2 = request.exactViewScale === undefined
+    ? request.camera.log2Distance
+    : binaryScaleLog2(request.exactViewScale);
+  const landscapeCoordinateLog2 = exactViewLog2
     + binaryScaleLog2(request.scene.focusScale)
     + binaryScaleLog2(landscape.coordinateScale);
   const landscapeCoordinateOctave = Math.floor(landscapeCoordinateLog2);
@@ -278,6 +281,7 @@ export function createGeometrySignature(request: RenderRequest): string {
     request.scene.landscape,
     normalized.aperture,
     request.surfaceDistanceHint ?? null,
+    request.exactViewScale ?? null,
     deepResolutionLockSignature(request.deepResolutionLock),
   ]);
 }

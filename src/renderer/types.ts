@@ -1,4 +1,11 @@
-import type { CameraState, RenderSettings, RendererMode, SceneState, Vec3 } from '../state/types';
+import type {
+  BinaryScale,
+  CameraState,
+  RenderSettings,
+  RendererMode,
+  SceneState,
+  Vec3,
+} from '../state/types';
 import type { PrecisionTier } from './precision';
 import type {
   DeepResolutionLockToken,
@@ -26,6 +33,12 @@ export interface RenderRequest {
   readonly seed?: number;
   /** Conservative visible-surface distance used only for LOD and precision policy. */
   readonly surfaceDistanceHint?: number;
+  /**
+   * Exact camera-scale projection for settled deep-coordinate work. The live
+   * camera remains a bounded number-based proxy; landscape perturbation can
+   * use this split scale after a stationary checkpoint has been committed.
+   */
+  readonly exactViewScale?: BinaryScale;
   /** Explicit committed authorization for deep arithmetic/reference use. */
   readonly deepResolutionLock?: DeepResolutionLockToken | null;
 }
@@ -126,13 +139,54 @@ export interface TiledFrameProgress {
   readonly totalSamples: number;
 }
 
+export interface TiledFrameAdaptiveConvergenceOptions {
+  /** Never accept a standard-error stop below this floor. Default 64 spp. */
+  readonly minimumSamplesPerPixel?: number;
+  /** Absolute luminance standard error; `null` disables error stopping. Default 0.01. */
+  readonly standardErrorThreshold?: number | null;
+  /** Hard stochastic-work ceiling. Default and absolute limit 4096 spp. */
+  readonly maximumSamplesPerPixel?: number;
+  /** Whole-frame sampling budget. Default and absolute limit 120,000 ms. */
+  readonly maxFrameTimeMs?: number;
+}
+
+export type TiledFrameStopReason =
+  | 'fixed-samples'
+  | 'standard-error'
+  | 'maximum-samples'
+  | 'time-budget';
+
+export interface TiledFrameQualityMetadata {
+  /** Conservative minimum sample count achieved by every tile in the frame. */
+  readonly achievedSamples: number;
+  /** Pixel-weighted mean luminance sample variance. */
+  readonly variance: number;
+  /** RMS standard error of the per-pixel mean luminance estimates. */
+  readonly standardError: number;
+  readonly stopReason: TiledFrameStopReason;
+  readonly elapsedMs: number;
+  /** True only when the requested statistical threshold was measured. */
+  readonly converged: boolean;
+  readonly minimumSamplesPerPixel: number;
+  readonly maximumSamplesPerPixel: number;
+  readonly standardErrorThreshold: number | null;
+}
+
+/** An ImageData subtype, so existing image/encoder consumers remain compatible. */
+export interface TiledFrameImage extends ImageData {
+  readonly quality: TiledFrameQualityMetadata;
+}
+
 export interface TiledFrameOptions {
   readonly width: number;
   readonly height: number;
+  /** Fixed target, or the requested floor when adaptive convergence is enabled. */
   readonly samplesPerPixel: number;
   readonly maxIterations: number;
   readonly maxSteps: number;
   readonly maxBounces: number;
+  /** Opt-in preserves the fixed-sample behavior of existing callers. */
+  readonly adaptiveConvergence?: boolean | TiledFrameAdaptiveConvergenceOptions;
   readonly tileSize?: number;
   readonly signal?: AbortSignal;
   readonly onProgress?: (progress: TiledFrameProgress) => void;

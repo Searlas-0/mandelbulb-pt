@@ -16,6 +16,13 @@ import {
   type TraceUniformContext,
 } from './uniforms';
 import {
+  createAdaptiveConvergencePolicy,
+  decideAdaptiveConvergence,
+  DEFAULT_CONVERGENCE_MINIMUM_SAMPLES_PER_PIXEL,
+  type AdaptiveConvergencePolicy,
+  type AdaptiveConvergenceReason,
+} from './adaptive-convergence';
+import {
   RendererAllocationError,
   RendererUnavailableError,
   ShaderCompilationError,
@@ -28,7 +35,10 @@ import {
   type RenderRequest,
   type PixelInspection,
   type SurfacePick,
+  type TiledFrameImage,
   type TiledFrameOptions,
+  type TiledFrameQualityMetadata,
+  type TiledFrameStopReason,
 } from './types';
 import type { PrecisionPolicy } from './precision';
 import {
@@ -78,8 +88,21 @@ const RECORD_BYTES_PER_PIXEL = 4 * Float32Array.BYTES_PER_ELEMENT;
 const GEOMETRY_RECORDS_PER_PIXEL = 2;
 const DEFAULT_TILE_SIZE = 512;
 const OFFLINE_SAMPLE_BATCH = 4;
+const OFFLINE_PROGRESS_INTERVAL_SAMPLES = 32;
+const OFFLINE_CONVERGENCE_INTERVAL_SAMPLES = 64;
 const MAX_REFERENCE_SAMPLES = 257;
 const REFERENCE_SAMPLE_BYTES = 4 * Float32Array.BYTES_PER_ELEMENT;
+
+interface TileConvergenceEstimate {
+  readonly achievedSamples: number;
+  readonly variance: number;
+  readonly standardError: number;
+  readonly pixelCount: number;
+}
+
+interface CompletedTileQuality extends TileConvergenceEstimate {
+  readonly stopReason: TiledFrameStopReason;
+}
 
 interface LandscapeReferenceContext {
   readonly landscapeReferenceLength: number;
@@ -465,7 +488,7 @@ export class WebGPURenderer {
   public async renderTiledFrame(
     request: RenderRequest,
     options: TiledFrameOptions,
-  ): Promise<ImageData> {
+  ): Promise<TiledFrameImage> {
     this.requireReady();
     while (this.activeWork) {
       await this.activeWork;
@@ -910,17 +933,38 @@ export class WebGPURenderer {
   private async performTiledFrame(
     request: RenderRequest,
     options: TiledFrameOptions,
-  ): Promise<ImageData> {
+  ): Promise<TiledFrameImage> {
+    const frameStartedAt = now();
     const device = this.requireDevice();
     const pipelines = this.requirePipelines();
     const width = Math.max(1, Math.floor(options.width));
     const height = Math.max(1, Math.floor(options.height));
     const samplesPerPixel = Math.max(1, Math.floor(options.samplesPerPixel));
+    const adaptiveOptions = typeof options.adaptiveConvergence === 'object'
+      ? options.adaptiveConvergence
+      : {};
+    const adaptiveEnabled = options.adaptiveConvergence !== undefined
+      && options.adaptiveConvergence !== false;
+    const adaptivePolicy: AdaptiveConvergencePolicy | null = adaptiveEnabled
+      ? createAdaptiveConvergencePolicy({
+        minimumSamplesPerPixel: Math.max(
+          DEFAULT_CONVERGENCE_MINIMUM_SAMPLES_PER_PIXEL,
+          samplesPerPixel,
+          adaptiveOptions.minimumSamplesPerPixel
+            ?? DEFAULT_CONVERGENCE_MINIMUM_SAMPLES_PER_PIXEL,
+        ),
+        standardErrorThreshold: adaptiveOptions.standardErrorThreshold,
+        maximumSamplesPerPixel: adaptiveOptions.maximumSamplesPerPixel,
+        maxFrameTimeMs: adaptiveOptions.maxFrameTimeMs,
+      })
+      : null;
+    const sampleLimit = adaptivePolicy?.maximumSamplesPerPixel ?? samplesPerPixel;
     const tileSize = Math.max(64, Math.floor(options.tileSize ?? DEFAULT_TILE_SIZE));
     const columns = Math.ceil(width / tileSize);
     const rows = Math.ceil(height / tileSize);
     const tileCount = columns * rows;
     const output = new Uint8ClampedArray(width * height * 4);
+    const completedTileQualities: CompletedTileQuality[] = [];
     const qualityRequest: RenderRequest = {
       ...request,
       mode: 'converging',
@@ -998,9 +1042,15 @@ export class WebGPURenderer {
         geometryPass.end();
         device.queue.submit([geometryEncoder.finish()]);
 
-        for (let sample = 0; sample < samplesPerPixel; sample += OFFLINE_SAMPLE_BATCH) {
+        let achievedSamples = 0;
+        let lastConvergenceCheckSamples = 0;
+        let latestEstimate: TileConvergenceEstimate | null = null;
+        let tileStopReason: TiledFrameStopReason = adaptiveEnabled
+          ? 'maximum-samples'
+          : 'fixed-samples';
+        while (achievedSamples < sampleLimit) {
           options.signal?.throwIfAborted();
-          const batch = Math.min(OFFLINE_SAMPLE_BATCH, samplesPerPixel - sample);
+          const batch = Math.min(OFFLINE_SAMPLE_BATCH, sampleLimit - achievedSamples);
           device.queue.writeBuffer(
             resources.traceUniform,
             0,
@@ -1011,7 +1061,7 @@ export class WebGPURenderer {
               fullHeight: height,
               tileX,
               tileY,
-              sampleIndex: sample,
+              sampleIndex: achievedSamples,
               phase: 0,
               offlineBatch: batch,
               deepArithmeticEnabled: deepResolutionDecision.enabled,
@@ -1027,27 +1077,79 @@ export class WebGPURenderer {
             divideRoundUp(localHeight, WORKGROUP_SIZE),
           );
           pass.end();
-          if (sample + batch >= samplesPerPixel) {
-            const denoise = encoder.beginComputePass({ label: 'Offline edge-aware denoise' });
-            denoise.setPipeline(pipelines.denoise);
-            denoise.setBindGroup(0, resources.denoiseBindGroup);
-            denoise.dispatchWorkgroups(
-              divideRoundUp(localWidth, WORKGROUP_SIZE),
-              divideRoundUp(localHeight, WORKGROUP_SIZE),
-            );
-            denoise.end();
-          }
           device.queue.submit([encoder.finish()]);
-          if ((sample / OFFLINE_SAMPLE_BATCH) % 8 === 7 || sample + batch >= samplesPerPixel) {
+          achievedSamples += batch;
+
+          const reachedMinimum = adaptivePolicy !== null
+            && achievedSamples >= adaptivePolicy.minimumSamplesPerPixel;
+          const convergenceCheckDue = reachedMinimum && (
+            lastConvergenceCheckSamples < adaptivePolicy.minimumSamplesPerPixel
+            || achievedSamples - lastConvergenceCheckSamples
+              >= OFFLINE_CONVERGENCE_INTERVAL_SAMPLES
+            || achievedSamples >= sampleLimit
+          );
+          const progressDue = achievedSamples % OFFLINE_PROGRESS_INTERVAL_SAMPLES === 0
+            || achievedSamples >= sampleLimit
+            || convergenceCheckDue;
+          if (convergenceCheckDue) {
+            latestEstimate = await this.readTileConvergenceEstimate(
+              resources,
+              localWidth,
+              localHeight,
+              achievedSamples,
+            );
+            lastConvergenceCheckSamples = achievedSamples;
+          } else if (progressDue) {
             await device.queue.onSubmittedWorkDone();
+          }
+          if (progressDue) {
             options.onProgress?.({
               tileIndex,
               tileCount,
-              completedSamples: sample + batch,
-              totalSamples: samplesPerPixel,
+              completedSamples: achievedSamples,
+              totalSamples: sampleLimit,
             });
           }
+
+          if (adaptivePolicy !== null) {
+            const decision = decideAdaptiveConvergence({
+              samplesPerPixel: achievedSamples,
+              elapsedMs: now() - frameStartedAt,
+              standardError: convergenceCheckDue
+                ? latestEstimate?.standardError
+                : undefined,
+            }, adaptivePolicy);
+            if (!decision.shouldContinue) {
+              tileStopReason = tiledFrameStopReason(decision.reason);
+              break;
+            }
+          }
         }
+
+        if (latestEstimate === null || latestEstimate.achievedSamples !== achievedSamples) {
+          latestEstimate = await this.readTileConvergenceEstimate(
+            resources,
+            localWidth,
+            localHeight,
+            achievedSamples,
+          );
+        }
+        completedTileQualities.push({ ...latestEstimate, stopReason: tileStopReason });
+
+        const denoiseEncoder = device.createCommandEncoder({
+          label: 'Offline edge-aware denoise',
+        });
+        const denoise = denoiseEncoder.beginComputePass({
+          label: 'Offline edge-aware denoise',
+        });
+        denoise.setPipeline(pipelines.denoise);
+        denoise.setBindGroup(0, resources.denoiseBindGroup);
+        denoise.dispatchWorkgroups(
+          divideRoundUp(localWidth, WORKGROUP_SIZE),
+          divideRoundUp(localHeight, WORKGROUP_SIZE),
+        );
+        denoise.end();
+        device.queue.submit([denoiseEncoder.finish()]);
 
         const tilePixels = await this.capturePixels(qualityRequest.settings.exposure);
         for (let row = 0; row < localHeight; row += 1) {
@@ -1059,7 +1161,54 @@ export class WebGPURenderer {
       }
     }
     this.invalidate();
-    return new ImageData(output, width, height);
+    const quality = summarizeTiledFrameQuality(
+      completedTileQualities,
+      adaptivePolicy,
+      samplesPerPixel,
+      now() - frameStartedAt,
+    );
+    const image = new ImageData(output, width, height);
+    Object.defineProperty(image, 'quality', {
+      configurable: false,
+      enumerable: true,
+      writable: false,
+      value: quality,
+    });
+    return image as TiledFrameImage;
+  }
+
+  private async readTileConvergenceEstimate(
+    resources: ResourceSet,
+    width: number,
+    height: number,
+    submittedSamples: number,
+  ): Promise<TileConvergenceEstimate> {
+    const device = this.requireDevice();
+    const pixelCount = width * height;
+    const byteSize = pixelCount * RECORD_BYTES_PER_PIXEL;
+    const readback = device.createBuffer({
+      label: 'Offline convergence moments readback',
+      size: byteSize * 2,
+      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+    });
+    try {
+      const encoder = device.createCommandEncoder({
+        label: 'Read offline convergence moments',
+      });
+      encoder.copyBufferToBuffer(resources.history, 0, readback, 0, byteSize);
+      encoder.copyBufferToBuffer(resources.moments, 0, readback, byteSize, byteSize);
+      device.queue.submit([encoder.finish()]);
+      await readback.mapAsync(GPUMapMode.READ);
+      const mapped = readback.getMappedRange();
+      const history = new Float32Array(mapped, 0, pixelCount * 4);
+      const moments = new Float32Array(mapped, byteSize, pixelCount * 4);
+      return estimateTileConvergence(history, moments, submittedSamples);
+    } finally {
+      if (readback.mapState === 'mapped') {
+        readback.unmap();
+      }
+      readback.destroy();
+    }
   }
 
   private async performCapture(options: CaptureOptions): Promise<Blob> {
@@ -1531,6 +1680,115 @@ function decodeOctahedral(packed: number): [number, number, number] {
   }
   const length = Math.hypot(x, y, z) || 1;
   return [x / length, y / length, z / length];
+}
+
+function tiledFrameStopReason(
+  reason: AdaptiveConvergenceReason,
+): Exclude<TiledFrameStopReason, 'fixed-samples'> {
+  if (reason === 'continue') {
+    throw new Error('A continuing convergence decision has no stop reason.');
+  }
+  return reason;
+}
+
+function estimateTileConvergence(
+  history: Float32Array,
+  moments: Float32Array,
+  submittedSamples: number,
+): TileConvergenceEstimate {
+  if (
+    history.length !== moments.length
+    || history.length === 0
+    || history.length % 4 !== 0
+  ) {
+    throw new RangeError('Convergence history and moments must contain matching vec4 records.');
+  }
+  const pixelCount = history.length / 4;
+  let achievedSamples = submittedSamples;
+  let varianceSum = 0;
+  let standardErrorSquareSum = 0;
+  let validPixelCount = 0;
+  let invalid = false;
+  for (let pixel = 0; pixel < pixelCount; pixel += 1) {
+    const offset = pixel * 4;
+    const sampleCount = history[offset + 3] ?? Number.NaN;
+    const variance = moments[offset + 2] ?? Number.NaN;
+    if (
+      !Number.isFinite(sampleCount)
+      || sampleCount < 1
+      || !Number.isFinite(variance)
+      || variance < 0
+    ) {
+      invalid = true;
+      continue;
+    }
+    achievedSamples = Math.min(achievedSamples, Math.floor(sampleCount));
+    varianceSum += variance;
+    standardErrorSquareSum += variance / sampleCount;
+    validPixelCount += 1;
+  }
+  if (invalid || validPixelCount !== pixelCount) {
+    return Object.freeze({
+      achievedSamples: 0,
+      variance: Number.MAX_VALUE,
+      standardError: Math.sqrt(Number.MAX_VALUE),
+      pixelCount,
+    });
+  }
+  return Object.freeze({
+    achievedSamples,
+    variance: varianceSum / pixelCount,
+    standardError: Math.sqrt(standardErrorSquareSum / pixelCount),
+    pixelCount,
+  });
+}
+
+function summarizeTiledFrameQuality(
+  tiles: readonly CompletedTileQuality[],
+  policy: AdaptiveConvergencePolicy | null,
+  fixedSamplesPerPixel: number,
+  elapsedMs: number,
+): TiledFrameQualityMetadata {
+  if (tiles.length === 0) {
+    throw new Error('A tiled frame must contain at least one completed tile.');
+  }
+  const totalPixels = tiles.reduce((sum, tile) => sum + tile.pixelCount, 0);
+  const achievedSamples = tiles.reduce(
+    (minimum, tile) => Math.min(minimum, tile.achievedSamples),
+    Number.MAX_SAFE_INTEGER,
+  );
+  const variance = tiles.reduce(
+    (sum, tile) => sum + tile.variance * (tile.pixelCount / totalPixels),
+    0,
+  );
+  const standardError = tiles.reduce(
+    (rootSquareSum, tile) => Math.hypot(
+      rootSquareSum,
+      tile.standardError * Math.sqrt(tile.pixelCount / totalPixels),
+    ),
+    0,
+  );
+  let stopReason: TiledFrameStopReason = 'fixed-samples';
+  if (policy !== null) {
+    if (tiles.some((tile) => tile.stopReason === 'time-budget')) {
+      stopReason = 'time-budget';
+    } else if (tiles.some((tile) => tile.stopReason === 'maximum-samples')) {
+      stopReason = 'maximum-samples';
+    } else {
+      stopReason = 'standard-error';
+    }
+  }
+  return Object.freeze({
+    achievedSamples,
+    variance,
+    standardError,
+    stopReason,
+    elapsedMs: Math.max(0, elapsedMs),
+    converged: stopReason === 'standard-error',
+    minimumSamplesPerPixel: policy?.minimumSamplesPerPixel ?? fixedSamplesPerPixel,
+    maximumSamplesPerPixel: policy?.maximumSamplesPerPixel ?? fixedSamplesPerPixel,
+    standardErrorThreshold: policy?.standardErrorThreshold ?? null,
+  });
 }
 
 function alignTo(value: number, alignment: number): number {

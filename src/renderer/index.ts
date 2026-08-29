@@ -1,4 +1,5 @@
 export { WebGPURenderer } from './WebGPURenderer';
+export * from './adaptive-convergence';
 export * from './deep-resolution';
 export {
   RendererAllocationError,
@@ -17,8 +18,12 @@ export type {
   RenderFrameResult,
   RenderRequest,
   SurfacePick,
+  TiledFrameAdaptiveConvergenceOptions,
+  TiledFrameImage,
   TiledFrameOptions,
   TiledFrameProgress,
+  TiledFrameQualityMetadata,
+  TiledFrameStopReason,
   Vec3,
 } from './types';
 export {

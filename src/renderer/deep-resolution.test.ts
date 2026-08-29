@@ -288,4 +288,14 @@ describe('committed Mandelbrot Landscape locks', () => {
     const scale = deepResolutionCoordinateScale(landscapeRequest({ focusOctave: -800 }));
     expect(scale).toEqual({ octave: -800, fraction: 0 });
   });
+
+  it('uses an exact settled view scale after the number camera reaches its proxy floor', () => {
+    const request: RenderRequest = {
+      ...landscapeRequest({ focusOctave: -20 }),
+      camera: { ...PRESETS.classic.camera, log2Distance: -40 },
+      exactViewScale: { octave: -700, fraction: -0.25 },
+    };
+
+    expect(deepResolutionCoordinateScale(request)).toEqual({ octave: -721, fraction: 0.75 });
+  });
 });

@@ -131,11 +131,14 @@ function sameLandscapeCenter(
 /** Scale on which the current implicit-coordinate arithmetic operates. */
 export function deepResolutionCoordinateScale(request: RenderRequest): BinaryScale {
   const surfaceDistance = request.surfaceDistanceHint;
+  const requestedCameraLog2 = request.exactViewScale === undefined
+    ? request.camera.log2Distance
+    : binaryScaleLog2(request.exactViewScale);
   const cameraLog2 = surfaceDistance !== undefined
     && Number.isFinite(surfaceDistance)
     && surfaceDistance > 0
-    ? Math.min(request.camera.log2Distance, Math.log2(surfaceDistance))
-    : request.camera.log2Distance;
+    ? Math.min(requestedCameraLog2, Math.log2(surfaceDistance))
+    : requestedCameraLog2;
   const commonLog2 = cameraLog2 + stateScaleLog2(request.scene.focusScale);
   const coordinateLog2 = request.scene.kind === 'mandelbrot-landscape'
     ? commonLog2 + stateScaleLog2(request.scene.landscape.coordinateScale)

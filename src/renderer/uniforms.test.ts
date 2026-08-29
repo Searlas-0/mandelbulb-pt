@@ -165,6 +165,37 @@ describe('renderer uniform normalization and packing', () => {
     expect(deep.slice(2)).toEqual([129, 1]);
   });
 
+  it('packs an exact settled view exponent independently of the live camera proxy', () => {
+    const request: RenderRequest = {
+      ...classicRequest(),
+      camera: { ...PRESETS.classic.camera, log2Distance: -40 },
+      exactViewScale: { octave: -700, fraction: 0.25 },
+      scene: {
+        ...PRESETS.classic.scene,
+        kind: 'mandelbrot-landscape',
+        focusScale: { octave: -2, fraction: 0 },
+        landscape: {
+          ...PRESETS.classic.scene.landscape,
+          coordinateScale: { octave: -3, fraction: -0.125 },
+        },
+      },
+    };
+    const floats = new Float32Array(createTraceUniformData(request, {
+      width: 800,
+      height: 600,
+      sampleIndex: 0,
+      phase: 0,
+      deepArithmeticEnabled: true,
+      landscapeReferenceLength: 65,
+      landscapeReferenceEnabled: true,
+    }));
+    const deep = slot(floats, 19);
+    const expectedLog2 = -700 + 0.25 - 2 - 3 - 0.125;
+
+    expect(deep[0]).toBeCloseTo(2 ** (expectedLog2 - Math.floor(expectedLog2)), 6);
+    expect(deep[1]).toBe(Math.floor(expectedLog2));
+  });
+
   it('uses cheap flight limits and grows settled geometry quality near surfaces', () => {
     const flight = resolveTraceConfiguration(classicRequest('flight'), {
       width: 1_920,
@@ -287,6 +318,10 @@ describe('renderer invalidation signatures', () => {
       camera: { ...request.camera, log2Distance: request.camera.log2Distance - 1 },
     };
     const approached: RenderRequest = { ...request, surfaceDistanceHint: 0.01 };
+    const projected: RenderRequest = {
+      ...request,
+      exactViewScale: { octave: -80, fraction: 0.125 },
+    };
 
     expect(createGeometrySignature(geometry)).not.toBe(createGeometrySignature(request));
     expect(createRadianceSignature(geometry)).toBe(createRadianceSignature(request));
@@ -294,6 +329,7 @@ describe('renderer invalidation signatures', () => {
     expect(createRadianceSignature(radiance)).not.toBe(createRadianceSignature(request));
     expect(createGeometrySignature(moved)).not.toBe(createGeometrySignature(request));
     expect(createGeometrySignature(approached)).not.toBe(createGeometrySignature(request));
+    expect(createGeometrySignature(projected)).not.toBe(createGeometrySignature(request));
   });
 
   it('treats palette, bounce, and deterministic seed changes as radiance', () => {
