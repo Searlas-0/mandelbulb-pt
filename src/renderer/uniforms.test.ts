@@ -66,7 +66,7 @@ describe('renderer uniform normalization and packing', () => {
       sampleIndex: 0x1_0000_0000 + 12,
       phase: 3,
       offlineBatch: 4,
-      deepAvailable: true,
+      deepArithmeticEnabled: true,
     });
     const floats = new Float32Array(buffer);
     const uints = new Uint32Array(buffer);
@@ -153,7 +153,7 @@ describe('renderer uniform normalization and packing', () => {
       height: 600,
       sampleIndex: 0,
       phase: 0,
-      deepAvailable: true,
+      deepArithmeticEnabled: true,
       landscapeReferenceLength: 129,
       landscapeReferenceEnabled: true,
     }));
@@ -171,7 +171,7 @@ describe('renderer uniform normalization and packing', () => {
       height: 1_080,
       sampleIndex: 0,
       phase: 0,
-      deepAvailable: true,
+      deepArithmeticEnabled: true,
     });
     const closeRequest: RenderRequest = {
       ...classicRequest('converging'),
@@ -187,15 +187,29 @@ describe('renderer uniform normalization and packing', () => {
       height: 1_440,
       sampleIndex: 0,
       phase: 0,
-      deepAvailable: true,
+      deepArithmeticEnabled: true,
     });
+    const unlocked = resolveTraceConfiguration(closeRequest, {
+      width: 2_560,
+      height: 1_440,
+      sampleIndex: 0,
+      phase: 0,
+    });
+    const unlockedUniforms = new Uint32Array(
+      createTraceUniformData(closeRequest, {
+        width: 2_560,
+        height: 1_440,
+        sampleIndex: 0,
+        phase: 0,
+      }),
+    );
     const uniforms = new Uint32Array(
       createTraceUniformData(closeRequest, {
         width: 2_560,
         height: 1_440,
         sampleIndex: 0,
         phase: 0,
-        deepAvailable: true,
+        deepArithmeticEnabled: true,
       }),
     );
 
@@ -208,6 +222,8 @@ describe('renderer uniform normalization and packing', () => {
     expect(settled.effectiveSteps).toBeGreaterThanOrEqual(384);
     expect(settled.precision.tier).toBe('deep');
     expect(slot(uniforms, 12)[3]).toBe(1);
+    expect(unlocked.precision.tier).toBe('deep-unavailable');
+    expect(slot(unlockedUniforms, 12)[3]).toBe(0);
   });
 });
 

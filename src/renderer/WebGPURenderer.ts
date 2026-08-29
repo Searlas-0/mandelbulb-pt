@@ -1,7 +1,8 @@
 import { getCameraPose } from '../camera';
 import { FixedPointReferenceOrbitProvider } from '../fractal/fixed-reference';
+import { DEFAULT_MANUAL_REFERENCE_GUARD_BITS } from '../fractal/reference-atlas';
 import { CAPTURE_SHADER, PRESENT_SHADER, TRACE_SHADER } from '../shaders';
-import { binaryScaleApproximate, binaryScaleLog2 } from '../state/scene';
+import { binaryScaleApproximate } from '../state/scene';
 import {
   createGeometrySignature,
   createPresentUniformData,
@@ -30,6 +31,14 @@ import {
   type TiledFrameOptions,
 } from './types';
 import type { PrecisionPolicy } from './precision';
+import {
+  createDeepResolutionLockToken,
+  markReferenceBuildFailed,
+  resolveDeepResolution,
+  type CreateDeepResolutionLockOptions,
+  type DeepResolutionDecision,
+  type DeepResolutionLockToken,
+} from './deep-resolution';
 
 interface PipelineSet {
   readonly progressive: GPUComputePipeline;
@@ -89,6 +98,14 @@ const DEFAULT_PRECISION: PrecisionPolicy = {
   deepUlp: 2 ** -44,
 };
 
+const DEFAULT_DEEP_RESOLUTION_DECISION: DeepResolutionDecision = Object.freeze({
+  enabled: false,
+  status: 'direct',
+  reason: 'unlocked',
+  method: null,
+  token: null,
+});
+
 export class WebGPURenderer {
   private readonly canvas: HTMLCanvasElement;
   private readonly options: RendererOptions;
@@ -119,9 +136,12 @@ export class WebGPURenderer {
   private lastPrecision: PrecisionPolicy = DEFAULT_PRECISION;
   private latencyMs = 0;
   private deepPrecisionAvailable = false;
-  private readonly referenceOrbitProvider = new FixedPointReferenceOrbitProvider();
+  private readonly referenceOrbitProvider = new FixedPointReferenceOrbitProvider({
+    guardBits: DEFAULT_MANUAL_REFERENCE_GUARD_BITS,
+  });
   private uploadedReferenceKey = '';
   private landscapeReferenceState: LandscapeReferenceState = 'not-needed';
+  private lastDeepResolutionDecision = DEFAULT_DEEP_RESOLUTION_DECISION;
 
   public constructor(canvas: HTMLCanvasElement, options: RendererOptions = {}) {
     this.canvas = canvas;
@@ -157,6 +177,39 @@ export class WebGPURenderer {
     return this.deepPrecisionAvailable;
   }
 
+  /** Snapshot a committed authorization token; no GPU work starts here. */
+  public createDeepResolutionLock(
+    request: RenderRequest,
+    options: CreateDeepResolutionLockOptions,
+  ): DeepResolutionLockToken {
+    const preliminary = resolveTraceConfiguration(request, {
+      width: this.width,
+      height: this.height,
+      sampleIndex: 0,
+      phase: 0,
+      deepArithmeticEnabled: false,
+    });
+    return createDeepResolutionLockToken(request, {
+      ...options,
+      requiredIterations: options.requiredIterations ?? preliminary.effectiveIterations,
+    });
+  }
+
+  /** Inspect whether a request would use deep work without rendering it. */
+  public inspectDeepResolution(request: RenderRequest): DeepResolutionDecision {
+    const preliminary = resolveTraceConfiguration(request, {
+      width: this.width,
+      height: this.height,
+      sampleIndex: 0,
+      phase: 0,
+      deepArithmeticEnabled: false,
+    });
+    return resolveDeepResolution(request, {
+      deepPrecisionAvailable: this.deepPrecisionAvailable,
+      requiredIterations: preliminary.effectiveIterations,
+    });
+  }
+
   public get telemetry(): RendererTelemetry {
     return {
       mode: this.lastMode,
@@ -175,6 +228,9 @@ export class WebGPURenderer {
       sceneKind: this.lastRequest?.scene.kind ?? 'mandelbulb',
       labView: this.lastRequest?.scene.labView ?? 'beauty',
       pathCountHigh: Math.floor(this.samples / 0x1_0000_0000),
+      deepResolutionStatus: this.lastDeepResolutionDecision.status,
+      deepResolutionReason: this.lastDeepResolutionDecision.reason,
+      deepResolutionRevision: this.lastDeepResolutionDecision.token?.revision ?? null,
     };
   }
 
@@ -186,10 +242,7 @@ export class WebGPURenderer {
   }
 
   private get reportedPrecisionTier(): PrecisionPolicy['tier'] {
-    if (
-      this.lastRequest?.scene.kind === 'mandelbrot-landscape'
-      && this.lastMode === 'flight'
-    ) {
+    if (this.lastMode === 'flight') {
       return 'f32';
     }
     return this.landscapeReferenceState === 'unavailable'
@@ -703,17 +756,27 @@ export class WebGPURenderer {
     this.lastGeometrySignature = geometrySignature;
     this.lastRadianceSignature = radianceSignature;
     this.lastRequest = request;
-    const baseContext: TraceUniformContext = {
+    const directContext: TraceUniformContext = {
       width: this.width,
       height: this.height,
       sampleIndex: this.samples,
       phase: this.phase,
-      deepAvailable: this.deepPrecisionAvailable,
+      deepArithmeticEnabled: false,
+    };
+    const preliminary = resolveTraceConfiguration(request, directContext);
+    this.lastDeepResolutionDecision = resolveDeepResolution(request, {
+      deepPrecisionAvailable: this.deepPrecisionAvailable,
+      requiredIterations: preliminary.effectiveIterations,
+    });
+    const baseContext: TraceUniformContext = {
+      ...directContext,
+      deepArithmeticEnabled: this.lastDeepResolutionDecision.enabled,
     };
     const resolved = resolveTraceConfiguration(request, baseContext);
     const referenceContext = await this.prepareLandscapeReference(
       request,
       resolved.effectiveIterations,
+      this.lastDeepResolutionDecision,
     );
     const contextData: TraceUniformContext = { ...baseContext, ...referenceContext };
     this.lastPrecision = resolved.precision;
@@ -868,12 +931,23 @@ export class WebGPURenderer {
         maxBounces: options.maxBounces,
       },
     };
+    const directQualityConfiguration = resolveTraceConfiguration(qualityRequest, {
+      width,
+      height,
+      sampleIndex: 0,
+      phase: 0,
+      deepArithmeticEnabled: false,
+    });
+    const deepResolutionDecision = resolveDeepResolution(qualityRequest, {
+      deepPrecisionAvailable: this.deepPrecisionAvailable,
+      requiredIterations: directQualityConfiguration.effectiveIterations,
+    });
     const qualityConfiguration = resolveTraceConfiguration(qualityRequest, {
       width,
       height,
       sampleIndex: 0,
       phase: 0,
-      deepAvailable: this.deepPrecisionAvailable,
+      deepArithmeticEnabled: deepResolutionDecision.enabled,
     });
 
     let tileIndex = 0;
@@ -887,6 +961,7 @@ export class WebGPURenderer {
         const referenceContext = await this.prepareLandscapeReference(
           qualityRequest,
           qualityConfiguration.effectiveIterations,
+          deepResolutionDecision,
         );
         device.queue.writeBuffer(
           resources.traceUniform,
@@ -900,7 +975,7 @@ export class WebGPURenderer {
             tileY,
             sampleIndex: 0,
             phase: 0,
-            deepAvailable: this.deepPrecisionAvailable,
+            deepArithmeticEnabled: deepResolutionDecision.enabled,
             ...referenceContext,
           }),
         );
@@ -939,7 +1014,7 @@ export class WebGPURenderer {
               sampleIndex: sample,
               phase: 0,
               offlineBatch: batch,
-              deepAvailable: this.deepPrecisionAvailable,
+              deepArithmeticEnabled: deepResolutionDecision.enabled,
               ...referenceContext,
             }),
           );
@@ -1081,57 +1156,55 @@ export class WebGPURenderer {
   private async prepareLandscapeReference(
     request: RenderRequest,
     maxIterations: number,
+    decision: DeepResolutionDecision,
   ): Promise<LandscapeReferenceContext> {
     const disabled: LandscapeReferenceContext = {
       landscapeReferenceLength: 0,
       landscapeReferenceEnabled: false,
     };
     this.landscapeReferenceState = 'not-needed';
-    if (request.mode === 'flight' || request.scene.kind !== 'mandelbrot-landscape') {
-      return disabled;
-    }
-
-    const coordinateLog2 = request.camera.log2Distance
-      + binaryScaleLog2(request.scene.focusScale)
-      + binaryScaleLog2(request.scene.landscape.coordinateScale);
-    // Direct f32 is both faster and more accurate enough while one pixel is
-    // still much larger than the ulp of the chart center.
-    if (coordinateLog2 >= -18) {
+    if (
+      request.mode === 'flight'
+      || request.scene.kind !== 'mandelbrot-landscape'
+      || !decision.enabled
+      || decision.method !== 'mandelbrot-perturbation'
+      || decision.token?.method !== 'mandelbrot-perturbation'
+    ) {
       return disabled;
     }
     if (!this.deepPrecisionAvailable) {
       this.landscapeReferenceState = 'unavailable';
+      this.lastDeepResolutionDecision = markReferenceBuildFailed(decision);
       return disabled;
     }
 
     try {
-      const orbit = await this.referenceOrbitProvider.buildReferenceOrbit({
-        center: {
-          real: request.scene.landscape.focusReal,
-          imaginary: request.scene.landscape.focusImaginary,
-        },
+      const token = decision.token;
+      const domain = token.domain;
+      const referenceIterations = Math.min(
+        MAX_REFERENCE_SAMPLES - 1,
         maxIterations,
-        scale: {
-          octave: Math.floor(coordinateLog2),
-          fraction: coordinateLog2 - Math.floor(coordinateLog2),
-        },
-        escapeRadius: 16,
+        domain.orbit.completeIterations,
+      );
+      const orbit = await this.referenceOrbitProvider.buildReferenceOrbit({
+        center: domain.center,
+        maxIterations: referenceIterations,
+        scale: domain.targetScale,
+        precisionBits: domain.orbit.precisionBits,
+        escapeRadius: domain.orbit.escapeRadius,
       });
       const packed = orbit.splitFloat32?.valuesHiLo;
       const sampleLength = Math.min(
         MAX_REFERENCE_SAMPLES,
         orbit.completeIterations + 1,
+        referenceIterations + 1,
       );
       if (!packed || sampleLength < 2) {
         this.landscapeReferenceState = 'unavailable';
+        this.lastDeepResolutionDecision = markReferenceBuildFailed(decision);
         return disabled;
       }
-      const key = orbit.metadata?.cacheKey ?? JSON.stringify([
-        request.scene.landscape.focusReal,
-        request.scene.landscape.focusImaginary,
-        maxIterations,
-        coordinateLog2,
-      ]);
+      const key = `${token.tokenId}:${orbit.metadata?.cacheKey ?? domain.orbit.cacheKey}`;
       if (key !== this.uploadedReferenceKey) {
         const upload = new Float32Array(sampleLength * 4);
         upload.set(packed.subarray(0, sampleLength * 4));
@@ -1151,6 +1224,7 @@ export class WebGPURenderer {
       // A scale beyond the configured precision budget stays navigable via
       // the bounded proxy and is explicitly not labelled as deep precision.
       this.landscapeReferenceState = 'unavailable';
+      this.lastDeepResolutionDecision = markReferenceBuildFailed(decision);
       return disabled;
     }
   }
@@ -1181,6 +1255,9 @@ export class WebGPURenderer {
       sceneKind: this.lastRequest?.scene.kind ?? 'mandelbulb',
       labView: this.lastRequest?.scene.labView ?? 'beauty',
       pathCountHigh: Math.floor(this.samples / 0x1_0000_0000),
+      deepResolutionStatus: this.lastDeepResolutionDecision.status,
+      deepResolutionReason: this.lastDeepResolutionDecision.reason,
+      deepResolutionRevision: this.lastDeepResolutionDecision.token?.revision ?? null,
       ...(reason ? { reason } : {}),
     };
   }

@@ -7,6 +7,7 @@ import {
 } from '../state/scene';
 import type { DyadicJSON, LabView } from '../state/types';
 import type { RenderRequest, Vec3 } from './types';
+import { deepResolutionLockSignature } from './deep-resolution';
 
 export const TRACE_UNIFORM_SIZE = 20 * 16;
 // `PresentUniforms` contains an f32 followed by a vec3f. WGSL aligns the vec3
@@ -24,7 +25,8 @@ export interface TraceUniformContext {
   readonly tileX?: number;
   readonly tileY?: number;
   readonly offlineBatch?: number;
-  readonly deepAvailable?: boolean;
+  /** Explicit authorization, not merely hardware capability. */
+  readonly deepArithmeticEnabled?: boolean;
   /** Number of uploaded reference-orbit entries, including Z_0. */
   readonly landscapeReferenceLength?: number;
   readonly landscapeReferenceEnabled?: boolean;
@@ -105,7 +107,7 @@ export function resolveTraceConfiguration(
     distance: geometricDistance,
     fovDegrees: normalized.fovDegrees,
     renderHeight: fullHeight,
-    deepAvailable: context.deepAvailable ?? false,
+    deepAvailable: context.deepArithmeticEnabled ?? false,
   });
   const detailRatio = normalized.hitEpsilon / Math.max(precision.pixelWorldSize * 0.25, 1e-30);
   const detailOctaves = Math.max(0, Math.ceil(Math.log2(Math.max(1, detailRatio))));
@@ -269,6 +271,7 @@ export function createGeometrySignature(request: RenderRequest): string {
     request.scene.focusScale,
     request.scene.landscape,
     normalized.aperture,
+    deepResolutionLockSignature(request.deepResolutionLock),
   ]);
 }
 

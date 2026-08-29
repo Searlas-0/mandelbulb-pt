@@ -1,5 +1,10 @@
 import type { CameraState, RenderSettings, RendererMode, SceneState, Vec3 } from '../state/types';
 import type { PrecisionTier } from './precision';
+import type {
+  DeepResolutionLockToken,
+  DeepResolutionReason,
+  DeepResolutionStatus,
+} from './deep-resolution';
 
 export type { RendererMode, Vec3 } from '../state/types';
 
@@ -19,6 +24,8 @@ export interface RenderRequest {
   readonly mode: RendererMode;
   /** Optional deterministic salt for repeatable captures. */
   readonly seed?: number;
+  /** Explicit committed authorization for deep arithmetic/reference use. */
+  readonly deepResolutionLock?: DeepResolutionLockToken | null;
 }
 
 export interface RenderFrameResult {
@@ -38,6 +45,9 @@ export interface RenderFrameResult {
   readonly sceneKind: SceneState['kind'];
   readonly labView: SceneState['labView'];
   readonly pathCountHigh: number;
+  readonly deepResolutionStatus: DeepResolutionStatus;
+  readonly deepResolutionReason: DeepResolutionReason;
+  readonly deepResolutionRevision: number | null;
   readonly reason?: 'busy';
 }
 
@@ -60,6 +70,9 @@ export interface RendererTelemetry {
   readonly sceneKind: SceneState['kind'];
   readonly labView: SceneState['labView'];
   readonly pathCountHigh: number;
+  readonly deepResolutionStatus: DeepResolutionStatus;
+  readonly deepResolutionReason: DeepResolutionReason;
+  readonly deepResolutionRevision: number | null;
 }
 
 export type RendererStatus =

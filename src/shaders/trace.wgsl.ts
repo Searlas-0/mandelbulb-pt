@@ -23,7 +23,7 @@ struct TraceUniforms {
   palette_c_bound: vec4f,
   // x: DE iterations, y: march steps, z: path bounces, w: flight flag
   limits: vec4u,
-  // x: seed, y: sample high word, z: offline batch, w: deep precision flag
+  // x: seed, y: sample high word, z: offline batch, w: authorized double-single flag
   random: vec4u,
   // x: GGX roughness, y: dielectric F0, z: dome angular radius, w: denoise
   material: vec4f,

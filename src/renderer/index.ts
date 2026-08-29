@@ -1,4 +1,5 @@
 export { WebGPURenderer } from './WebGPURenderer';
+export * from './deep-resolution';
 export {
   RendererAllocationError,
   RendererUnavailableError,
@@ -48,3 +49,4 @@ export {
   ulpAtMagnitude,
 } from './precision';
 export type { PrecisionPolicy, PrecisionTier } from './precision';
+export * from './precision-frontier';
