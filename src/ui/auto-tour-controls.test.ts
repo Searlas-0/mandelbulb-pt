@@ -1,10 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { AnimationProductionProgress } from '../animation/production';
 import {
+  AUTO_TOUR_CONTROLS_MAX_DEPTH_N,
   AUTO_TOUR_CONTROLS_MAX_DURATION_SECONDS,
   AUTO_TOUR_CONTROLS_MIN_DURATION_SECONDS,
   computeAutomaticTourDurationSecondsForDepth,
   createAutoTourControls,
+  validateAutoTourStartRequest,
   type AutoTourStartRequest,
 } from './auto-tour-controls';
 
@@ -182,12 +184,41 @@ describe('automatic depth tour controls', () => {
       AUTO_TOUR_CONTROLS_MIN_DURATION_SECONDS,
     );
     expect(computeAutomaticTourDurationSecondsForDepth(8, 4)).toBeCloseTo(6.6);
-    expect(computeAutomaticTourDurationSecondsForDepth(1_000_000)).toBe(
+    expect(computeAutomaticTourDurationSecondsForDepth(AUTO_TOUR_CONTROLS_MAX_DEPTH_N)).toBe(
       AUTO_TOUR_CONTROLS_MAX_DURATION_SECONDS,
     );
     expect(() => computeAutomaticTourDurationSecondsForDepth(3, 4)).toThrow(
-      'no smaller than 4',
+      'from 4 to 4,000',
     );
+    expect(() => computeAutomaticTourDurationSecondsForDepth(
+      AUTO_TOUR_CONTROLS_MAX_DEPTH_N + 1,
+    )).toThrow('from 0 to 4,000');
+  });
+
+  it('validates and canonicalizes persisted automatic-tour requests', () => {
+    const stored = {
+      finalDepthN: 96,
+      finalDepth: { octave: -96, fraction: 0 },
+      seed: '  saved-tour  ',
+      durationMode: 'automatic',
+      durationSeconds: 48,
+      resolution: '1440p',
+      quality: 'final',
+      featureBias: { left: 0.1, top: 0.2, right: 0.8, bottom: 0.7 },
+    };
+
+    expect(validateAutoTourStartRequest(stored)).toEqual({
+      ...stored,
+      seed: 'saved-tour',
+    });
+    expect(() => validateAutoTourStartRequest({
+      ...stored,
+      finalDepth: { octave: -95, fraction: 0 },
+    })).toThrow('does not match its exact binary target');
+    expect(() => validateAutoTourStartRequest({
+      ...stored,
+      resolution: '8k',
+    })).toThrow('Unknown offline resolution');
   });
 
   it('builds an accessible form and exposes an exact 2^-N start request', () => {
@@ -281,6 +312,38 @@ describe('automatic depth tour controls', () => {
     expect(start.disabled).toBe(true);
     controls.setDisabled(false);
     expect(start.disabled).toBe(false);
+  });
+
+  it('applies a scene-specific depth capability without exceeding the provider bound', () => {
+    const controls = createAutoTourControls({
+      document: testDocument(),
+      callbacks: { onStart: vi.fn() },
+    });
+    const depth = findByIdSuffix(rootElement(controls), '-depth');
+
+    controls.setMaximumDepthN(40);
+
+    expect(depth.max).toBe('40');
+    expect(controls.getRequest()).toMatchObject({
+      finalDepthN: 32,
+      finalDepth: { octave: -32, fraction: 0 },
+    });
+    expect(() => controls.setMaximumDepthN(AUTO_TOUR_CONTROLS_MAX_DEPTH_N + 1)).toThrow(
+      'from 0 to 4,000',
+    );
+
+    controls.setMaximumDepthN(AUTO_TOUR_CONTROLS_MAX_DEPTH_N);
+    controls.setStartDepthN(120);
+    expect(depth.min).toBe('120');
+    expect(depth.max).toBe('4000');
+
+    controls.setMaximumDepthN(40);
+    expect(depth.min).toBe('40');
+    expect(depth.max).toBe('40');
+    expect(controls.getRequest()).toMatchObject({
+      finalDepthN: 40,
+      finalDepth: { octave: -40, fraction: 0 },
+    });
   });
 
   it('delegates fixed-aspect viewport selection and reports the chosen bias', async () => {

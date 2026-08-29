@@ -141,6 +141,7 @@ export function createTraceUniformData(
   const resolved = resolveTraceConfiguration(request, context);
   const { normalized, precision } = resolved;
   const pose = getCameraPose(request.camera);
+  const viewBasis = request.viewBasis ?? pose;
   const splitPivot = splitVec3(request.camera.pivot);
   const palettes = request.settings.palette.map(parseHexColor) as [Vec3, Vec3, Vec3];
   const buffer = new ArrayBuffer(TRACE_UNIFORM_SIZE);
@@ -176,9 +177,9 @@ export function createTraceUniformData(
     ...splitPivot.low,
     Math.tan((normalized.fovDegrees * Math.PI) / 360),
   );
-  writeVec4(floats, 4, ...pose.forward, precision.precisionFloorLocal);
-  writeVec4(floats, 5, ...pose.right, normalized.hitEpsilon);
-  writeVec4(floats, 6, ...pose.up, normalized.marchSafety);
+  writeVec4(floats, 4, ...viewBasis.forward, precision.precisionFloorLocal);
+  writeVec4(floats, 5, ...viewBasis.right, normalized.hitEpsilon);
+  writeVec4(floats, 6, ...viewBasis.up, normalized.marchSafety);
   writeVec4(
     floats,
     7,
@@ -269,6 +270,7 @@ export function createGeometrySignature(request: RenderRequest): string {
   const normalized = normalizeTraceSettings(request);
   return JSON.stringify([
     request.camera,
+    request.viewBasis ?? null,
     normalized.power,
     normalized.maxIterations,
     normalized.bailout,

@@ -21,8 +21,10 @@ const mediabunny = vi.hoisted(() => ({
   addCalls: [] as { timestamp: number; duration: number }[],
   cancelCalls: 0,
   finalizeCalls: 0,
+  finalizeGate: null as Promise<void> | null,
   frameRate: null as number | null,
   gate: null as Promise<void> | null,
+  onFinalized: null as (() => void) | null,
   probe: vi.fn<(codec: string) => Promise<boolean>>(),
 }));
 
@@ -68,9 +70,14 @@ vi.mock('mediabunny', () => {
     public async finalize(): Promise<void> {
       this.state = 'finalizing';
       mediabunny.finalizeCalls += 1;
+      await mediabunny.finalizeGate;
+      if (this.isCanceled()) {
+        throw new DOMException('Mock output was cancelled during finalization.', 'AbortError');
+      }
       const writer = this.options.target.writable.getWriter();
       await writer.close();
       this.state = 'finalized';
+      mediabunny.onFinalized?.();
     }
 
     public async cancel(): Promise<void> {
@@ -79,6 +86,10 @@ vi.mock('mediabunny', () => {
         await this.options.target.writable.abort();
       }
       this.state = 'canceled';
+    }
+
+    private isCanceled(): boolean {
+      return this.state === 'canceled';
     }
   }
 
@@ -135,8 +146,10 @@ beforeEach(() => {
   mediabunny.addCalls.length = 0;
   mediabunny.cancelCalls = 0;
   mediabunny.finalizeCalls = 0;
+  mediabunny.finalizeGate = null;
   mediabunny.frameRate = null;
   mediabunny.gate = null;
+  mediabunny.onFinalized = null;
   mediabunny.probe.mockReset();
   mediabunny.probe.mockResolvedValue(true);
 });
@@ -235,5 +248,54 @@ describe('sequential WebM encoder', () => {
     expect(encoder.state).toBe('cancelled');
     expect(mediabunny.cancelCalls).toBe(1);
     expect(sink.discard).toHaveBeenCalled();
+  });
+
+  it('keeps durably finalized output when an abort arrives at the finalize boundary', async () => {
+    const controller = new AbortController();
+    const sink = fakeSink();
+    const progress: SequentialWebMEncoderProgress[] = [];
+    const encoder = await createSequentialWebMEncoder({
+      sink,
+      canvas: fakeCanvas().canvas,
+      width: 4,
+      height: 2,
+      signal: controller.signal,
+      onProgress: (value) => progress.push(value),
+    });
+    mediabunny.onFinalized = () => controller.abort('late cancellation');
+
+    await expect(encoder.finalize()).resolves.toMatchObject({
+      frameCount: 0,
+      frameRate: 30,
+    });
+
+    expect(controller.signal.aborted).toBe(true);
+    expect(encoder.state).toBe('completed');
+    expect(progress.at(-1)).toMatchObject({ state: 'completed' });
+    expect(mediabunny.cancelCalls).toBe(0);
+    expect(sink.discard).not.toHaveBeenCalled();
+  });
+
+  it('cancels safely while output finalization is still pending', async () => {
+    const finalizeGate = deferred();
+    mediabunny.finalizeGate = finalizeGate.promise;
+    const controller = new AbortController();
+    const sink = fakeSink();
+    const encoder = await createSequentialWebMEncoder({
+      sink,
+      canvas: fakeCanvas().canvas,
+      width: 4,
+      height: 2,
+      signal: controller.signal,
+    });
+
+    const finalization = encoder.finalize();
+    controller.abort(new DOMException('Cancel pending finalize.', 'AbortError'));
+    finalizeGate.resolve();
+
+    await expect(finalization).rejects.toMatchObject({ name: 'AbortError' });
+    expect(encoder.state).toBe('cancelled');
+    expect(mediabunny.cancelCalls).toBe(1);
+    expect(sink.discard).toHaveBeenCalledOnce();
   });
 });

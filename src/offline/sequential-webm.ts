@@ -195,6 +195,7 @@ class MediabunnySequentialWebMEncoder implements SequentialWebMEncoder {
   private addInFlight = false;
   private currentFrameIndex: number | null = null;
   private cancelPromise: Promise<void> | null = null;
+  private cancellationReason: unknown;
 
   public constructor(private readonly options: StartedSequentialWebMEncoderOptions) {
     this.codec = options.codec;
@@ -271,12 +272,23 @@ class MediabunnySequentialWebMEncoder implements SequentialWebMEncoder {
     this.emitProgress();
     try {
       await this.options.output.finalize();
-      throwIfAborted(this.options.signal);
+      if (this.cancelPromise !== null) {
+        await this.cancelPromise;
+        throw this.cancellationReason ?? new DOMException(
+          'Sequential WebM encoding was cancelled during finalization.',
+          'AbortError',
+        );
+      }
       this.currentState = 'completed';
       this.detachAbortListener();
       this.emitProgress();
       return this.result();
     } catch (error) {
+      if (this.cancelPromise !== null) {
+        await this.cancelPromise;
+        this.detachAbortListener();
+        throw this.cancellationReason ?? error;
+      }
       this.currentState = 'failed';
       this.emitProgress();
       await this.cancelOutputAndDiscard(error);
@@ -289,7 +301,13 @@ class MediabunnySequentialWebMEncoder implements SequentialWebMEncoder {
     if (this.currentState === 'completed' || this.currentState === 'cancelled') {
       return Promise.resolve();
     }
-    this.cancelPromise ??= this.performCancel(reason);
+    if (this.currentState === 'finalizing' && this.options.output.state === 'finalized') {
+      return Promise.resolve();
+    }
+    if (this.cancelPromise === null) {
+      this.cancellationReason = reason;
+      this.cancelPromise = this.performCancel(reason);
+    }
     return this.cancelPromise;
   }
 

@@ -1,5 +1,6 @@
 export * from './asset-repository';
 export * from './auto-tour-path';
+export * from './checkpoint-projection';
 export * from './cinematic';
 export * from './path';
 export * from './path-v2';

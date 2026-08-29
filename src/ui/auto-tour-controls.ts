@@ -16,6 +16,8 @@ import {
 export const AUTO_TOUR_CONTROLS_MIN_DURATION_SECONDS = 4;
 export const AUTO_TOUR_CONTROLS_MAX_DURATION_SECONDS = 120;
 export const AUTO_TOUR_CONTROLS_DEFAULT_DEPTH_INCREMENT = 32;
+/** Leaves 64+ guard bits below the fixed-point provider's 4096-bit ceiling. */
+export const AUTO_TOUR_CONTROLS_MAX_DEPTH_N = 4_000;
 
 export type AutoTourDurationMode = 'automatic' | 'override';
 
@@ -73,6 +75,7 @@ export interface AutoTourControls {
   readonly element: HTMLElement;
   getRequest(): AutoTourStartRequest;
   setStartDepthN(startDepthN: number): void;
+  setMaximumDepthN(maximumDepthN: number): void;
   setDisabled(disabled: boolean): void;
   setFeatureBias(box: NormalizedFeatureBox | null): void;
   setProductionProgress(progress: AnimationProductionProgress | null): void;
@@ -84,6 +87,77 @@ export class AutoTourControlsValidationError extends Error {
     super(message);
     this.name = 'AutoTourControlsValidationError';
   }
+}
+
+export function validateAutoTourStartRequest(value: unknown): AutoTourStartRequest {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    throw new AutoTourControlsValidationError('The stored automatic-tour request is invalid.');
+  }
+  const record = value as Record<string, unknown>;
+  if (typeof record.finalDepthN !== 'number') {
+    throw new AutoTourControlsValidationError('The stored automatic-tour depth is invalid.');
+  }
+  const finalDepthN = validateDepthN(record.finalDepthN, 0, 'Final depth');
+  const finalDepth = record.finalDepth;
+  if (
+    finalDepth === null
+    || typeof finalDepth !== 'object'
+    || Array.isArray(finalDepth)
+    || (finalDepth as Record<string, unknown>).octave !== -finalDepthN
+    || (finalDepth as Record<string, unknown>).fraction !== 0
+  ) {
+    throw new AutoTourControlsValidationError(
+      'The stored automatic-tour depth does not match its exact binary target.',
+    );
+  }
+  const seed = typeof record.seed === 'string' ? record.seed.trim() : '';
+  if (seed.length === 0 || seed.length > 128) {
+    throw new AutoTourControlsValidationError(
+      'The stored automatic-tour seed must contain from 1 to 128 characters.',
+    );
+  }
+  const durationMode = record.durationMode;
+  if (durationMode !== 'automatic' && durationMode !== 'override') {
+    throw new AutoTourControlsValidationError('The stored automatic-tour duration mode is invalid.');
+  }
+  if (typeof record.durationSeconds !== 'number') {
+    throw new AutoTourControlsValidationError('The stored automatic-tour duration is invalid.');
+  }
+  const durationSeconds = validateDuration(record.durationSeconds);
+  const resolution = record.resolution;
+  if (typeof resolution !== 'string') {
+    throw new AutoTourControlsValidationError('The stored automatic-tour resolution is invalid.');
+  }
+  assertResolutionId(resolution);
+  const quality = record.quality;
+  if (typeof quality !== 'string') {
+    throw new AutoTourControlsValidationError('The stored automatic-tour quality is invalid.');
+  }
+  assertQualityId(quality);
+  const rawFeatureBias = record.featureBias;
+  let featureBias: NormalizedFeatureBox | undefined;
+  if (rawFeatureBias !== undefined) {
+    if (
+      rawFeatureBias === null
+      || typeof rawFeatureBias !== 'object'
+      || Array.isArray(rawFeatureBias)
+    ) {
+      throw new AutoTourControlsValidationError(
+        'The stored automatic-tour feature bias is invalid.',
+      );
+    }
+    featureBias = validateFeatureBox(rawFeatureBias as unknown as NormalizedFeatureBox);
+  }
+  return {
+    finalDepthN,
+    finalDepth: { octave: -finalDepthN, fraction: 0 },
+    seed,
+    durationMode,
+    durationSeconds,
+    resolution,
+    quality,
+    ...(featureBias === undefined ? {} : { featureBias }),
+  };
 }
 
 const ACTIVE_PRODUCTION_STAGES: ReadonlySet<AnimationProductionStage> = new Set([
@@ -163,10 +237,11 @@ export function createAutoTourControls(
   const callbacks = options.callbacks ?? {};
   const initial = options.initial ?? {};
   let startDepthN = options.startDepthN ?? 0;
+  let maximumDepthN = AUTO_TOUR_CONTROLS_MAX_DEPTH_N;
   validateDepthN(startDepthN, 0, 'Start depth');
 
   const defaultFinalDepthN = Math.min(
-    Number.MAX_SAFE_INTEGER,
+    maximumDepthN,
     startDepthN + AUTO_TOUR_CONTROLS_DEFAULT_DEPTH_INCREMENT,
   );
   const initialFinalDepthN = initial.finalDepthN ?? defaultFinalDepthN;
@@ -205,9 +280,9 @@ export function createAutoTourControls(
   );
 
   const depthInput = createElement(ownerDocument, 'input') as HTMLInputElement;
-  configureNumberInput(depthInput, startDepthN, Number.MAX_SAFE_INTEGER, 1);
+  configureNumberInput(depthInput, startDepthN, maximumDepthN, 1);
   depthInput.value = String(initialFinalDepthN);
-  const depthHelp = 'Exact target scale 2^-N. It must be at least as deep as the current starting view.';
+  const depthHelp = `Exact target scale 2^-N. The 3D bulb uses its local projector limit; Landscape supports N up to ${AUTO_TOUR_CONTROLS_MAX_DEPTH_N.toLocaleString()} with 64+ guard bits.`;
   setupGrid.append(createField(
     ownerDocument,
     `${instanceId}-depth`,
@@ -491,6 +566,11 @@ export function createAutoTourControls(
 
   function getRequest(): AutoTourStartRequest {
     const finalDepthN = readDepthInput(depthInput, startDepthN);
+    if (finalDepthN > maximumDepthN) {
+      throw new AutoTourControlsValidationError(
+        `This scene supports automatic depth N up to ${maximumDepthN.toLocaleString()}.`,
+      );
+    }
     const seed = seedInput.value.trim();
     if (seed.length === 0) {
       throw new AutoTourControlsValidationError('Enter a deterministic tour seed.');
@@ -656,17 +736,45 @@ export function createAutoTourControls(
     getRequest,
     setStartDepthN(nextStartDepthN): void {
       validateDepthN(nextStartDepthN, 0, 'Start depth');
-      if (nextStartDepthN === startDepthN) {
+      const resolvedStartDepthN = Math.min(maximumDepthN, nextStartDepthN);
+      if (resolvedStartDepthN === startDepthN) {
         return;
       }
-      startDepthN = nextStartDepthN;
+      startDepthN = resolvedStartDepthN;
       depthInput.min = String(startDepthN);
       const selectedFinalDepthN = depthInput.valueAsNumber;
       if (!Number.isSafeInteger(selectedFinalDepthN) || selectedFinalDepthN < startDepthN) {
         depthInput.value = String(Math.min(
-          Number.MAX_SAFE_INTEGER,
+          maximumDepthN,
           startDepthN + AUTO_TOUR_CONTROLS_DEFAULT_DEPTH_INCREMENT,
         ));
+      }
+      if (!overrideDuration.checked) {
+        refreshDuration();
+      }
+      refreshEnabledState();
+    },
+    setMaximumDepthN(nextMaximumDepthN): void {
+      if (
+        !Number.isSafeInteger(nextMaximumDepthN)
+        || nextMaximumDepthN < 0
+        || nextMaximumDepthN > AUTO_TOUR_CONTROLS_MAX_DEPTH_N
+      ) {
+        throw new AutoTourControlsValidationError(
+          `Maximum depth N must be an integer from 0 to ${AUTO_TOUR_CONTROLS_MAX_DEPTH_N.toLocaleString()}.`,
+        );
+      }
+      if (nextMaximumDepthN === maximumDepthN) {
+        return;
+      }
+      maximumDepthN = nextMaximumDepthN;
+      depthInput.max = String(maximumDepthN);
+      if (startDepthN > maximumDepthN) {
+        startDepthN = maximumDepthN;
+        depthInput.min = String(startDepthN);
+      }
+      if (depthInput.valueAsNumber > maximumDepthN) {
+        depthInput.value = String(maximumDepthN);
       }
       if (!overrideDuration.checked) {
         refreshDuration();
@@ -772,9 +880,13 @@ function configureNumberInput(
 }
 
 function validateDepthN(value: number, minimum: number, label: string): number {
-  if (!Number.isSafeInteger(value) || value < minimum) {
+  if (
+    !Number.isSafeInteger(value)
+    || value < minimum
+    || value > AUTO_TOUR_CONTROLS_MAX_DEPTH_N
+  ) {
     throw new AutoTourControlsValidationError(
-      `${label} N must be a safe integer no smaller than ${minimum.toLocaleString()}.`,
+      `${label} N must be an integer from ${minimum.toLocaleString()} to ${AUTO_TOUR_CONTROLS_MAX_DEPTH_N.toLocaleString()}.`,
     );
   }
   return value;

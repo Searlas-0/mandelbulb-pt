@@ -277,6 +277,17 @@ select:disabled {
   box-shadow: inset 0 0 0 2px var(--cyan-bright);
 }
 
+.automatic-tour-frame-preview {
+  position: absolute;
+  z-index: 1;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  pointer-events: none;
+  background: #000;
+}
+
 .composition-guide {
   position: absolute;
   z-index: 2;
@@ -382,6 +393,65 @@ select:disabled {
 .precision-frontier__detail {
   color: var(--ink-muted);
   font-size: 0.56rem;
+}
+
+.viewport-feature-selector {
+  position: fixed;
+  z-index: 80;
+  cursor: crosshair;
+  border: 1px solid color-mix(in srgb, var(--cyan-bright) 70%, transparent);
+  background: color-mix(in srgb, var(--ink) 8%, transparent);
+  touch-action: none;
+}
+
+.viewport-feature-selector__instruction {
+  position: absolute;
+  inset-block-start: 0.75rem;
+  inset-inline-start: 50%;
+  translate: -50% 0;
+  inline-size: max-content;
+  max-inline-size: calc(100% - 1.5rem);
+  padding: 0.45rem 0.7rem;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  color: var(--ink-strong);
+  background: color-mix(in srgb, var(--panel) 92%, transparent);
+  box-shadow: var(--shadow-soft);
+  font-size: 0.75rem;
+  pointer-events: none;
+}
+
+.viewport-feature-selector__box {
+  position: absolute;
+  display: none;
+  border: 2px solid var(--cyan-bright);
+  background:
+    linear-gradient(90deg, transparent 49.5%, var(--cyan-bright) 50%, transparent 50.5%),
+    linear-gradient(transparent 49.5%, var(--cyan-bright) 50%, transparent 50.5%),
+    color-mix(in srgb, var(--cyan) 10%, transparent);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--ink) 55%, transparent);
+  pointer-events: none;
+}
+
+.viewport-feature-selector[data-dragging="true"] .viewport-feature-selector__box {
+  display: block;
+}
+
+.viewport-dolly-target__crosshair {
+  position: absolute;
+  inline-size: 2.6rem;
+  block-size: 2.6rem;
+  translate: -50% -50%;
+  background:
+    linear-gradient(90deg, transparent calc(50% - 0.5px), var(--cyan-bright) 50%, transparent calc(50% + 0.5px)),
+    linear-gradient(transparent calc(50% - 0.5px), var(--cyan-bright) 50%, transparent calc(50% + 0.5px));
+  filter: drop-shadow(0 0 2px rgb(0 0 0 / 80%));
+  pointer-events: none;
+}
+
+.viewport-feature-selector[data-mode="dolly-target"] .viewport-feature-selector__instruction {
+  inset-block-start: auto;
+  inset-block-end: 0.75rem;
 }
 
 .scene-mode,
@@ -750,6 +820,25 @@ select:disabled {
   font-weight: 650;
   letter-spacing: 0.06em;
   text-transform: uppercase;
+}
+
+.performance-group {
+  display: grid;
+  gap: 0.55rem;
+  padding-block: 0.85rem;
+  border-block-start: 1px solid var(--line);
+}
+
+.performance-group__title {
+  margin: 0;
+  color: var(--ink-strong);
+  font-size: 0.78rem;
+  letter-spacing: 0.04em;
+}
+
+.performance-group > .advanced-controls,
+.performance-group > .control-section {
+  margin-block-start: 0.2rem;
 }
 
 .key-bindings {

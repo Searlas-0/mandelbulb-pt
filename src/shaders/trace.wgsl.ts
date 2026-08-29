@@ -606,19 +606,30 @@ fn landscape_chart(local_xy: vec2f) -> DistanceResult {
   return DistanceResult(height, normalized_estimate, orbit.iterations, orbit.escaped);
 }
 
+// Convert a camera-pivot-relative ray point into the spatial chart whose
+// origin carries the exact Mandelbrot focus. Automatic-tour checkpoints keep
+// both terms small; the exact complex exponent remains in deep_landscape.
+fn landscape_chart_point(local_point: vec3f) -> vec3f {
+  let scale = max(abs(uniforms.camera_pivot_hi_scale.w), 1e-30);
+  let pivot = uniforms.camera_pivot_hi_scale.xyz + uniforms.camera_pivot_lo_fov.xyz;
+  return local_point + (pivot - uniforms.landscape_focus_world.xyz) / scale;
+}
+
 fn scene_signed_field(local_point: vec3f) -> f32 {
   if (uniforms.scene_flags.x == 1u) {
-    return local_point.z - landscape_chart(local_point.xy).distance;
+    let chart_point = landscape_chart_point(local_point);
+    return chart_point.z - landscape_chart(chart_point.xy).distance;
   }
   return mandelbulb_distance(local_point).distance;
 }
 
 fn scene_distance(local_point: vec3f) -> DistanceResult {
   if (uniforms.scene_flags.x == 1u) {
-    let chart = landscape_chart(local_point.xy);
+    let chart_point = landscape_chart_point(local_point);
+    let chart = landscape_chart(chart_point.xy);
     // Tangent-plane distance with a conservative global slope guard. Bracketed
     // refinement in march_ray supplies the final intersection accuracy.
-    return DistanceResult(abs(local_point.z - chart.distance) * 0.38, chart.trap, chart.iterations, chart.escaped);
+    return DistanceResult(abs(chart_point.z - chart.distance) * 0.38, chart.trap, chart.iterations, chart.escaped);
   }
   return mandelbulb_distance(local_point);
 }

@@ -1,5 +1,6 @@
 import { PRESET_LIST } from '../state';
 import {
+  MANDELBULB_LEGACY_DEPTH_FLOOR,
   MAX_PROCEDURAL_SHOT_DURATION_SECONDS,
   type AnimationAssetManifest,
   type AnimationProductionProgress,
@@ -31,7 +32,10 @@ import {
 } from './controls';
 import type { NumericControlDefinition } from './controls';
 import { createAnimationLibrary } from './animation-library';
-import { createAutoTourControls } from './auto-tour-controls';
+import {
+  AUTO_TOUR_CONTROLS_MAX_DEPTH_N,
+  createAutoTourControls,
+} from './auto-tour-controls';
 import type {
   AnimationProgress,
   AnimationRecordingState,
@@ -187,6 +191,12 @@ function createNumericControl(
   input.step = String(definition.step);
   input.dataset.setting = definition.key;
   input.setAttribute('aria-describedby', helpId);
+  if (definition.key === 'hitEpsilon' || definition.key === 'marchSafety') {
+    // In the Performance tab, every range reads performance → fidelity from
+    // left to right even when the mathematical parameter decreases.
+    input.dir = 'rtl';
+    input.dataset.fidelityDirection = 'inverse';
+  }
 
   const help = element('p', 'control__help', definition.help);
   help.id = helpId;
@@ -322,6 +332,7 @@ function createCameraHelp(): HTMLDetailsElement {
     ['Dolly', 'Wheel · LT / RT'],
     ['Base speed', 'Shift + wheel'],
     ['Steady dolly', 'Ctrl + wheel'],
+    ['Frame target', 'Hold right + left-drag'],
     ['Move', 'W A S D'],
     ['Down / up', 'Q / E · LB / RB'],
     ['Freeze', 'F · gamepad A'],
@@ -370,7 +381,11 @@ function createAnimationStudio(): AnimationStudioElements {
   const recordingActions = element('div', 'animation-studio__actions');
   const record = button('button button--quiet animation-studio__record', 'Record');
   const stop = button('button button--quiet animation-studio__stop', 'Stop');
-  const recordingStatus = element('span', 'animation-studio__status', 'No recorded path');
+  const recordingStatus = element(
+    'span',
+    'animation-studio__status animation-studio__recording-status',
+    'No recorded path',
+  );
   recordingStatus.setAttribute('role', 'status');
   recordingActions.append(record, stop);
   const speed = element('input') as HTMLInputElement;
@@ -660,7 +675,7 @@ function isActiveAutoTourProgress(progress: AnimationProductionProgress | null):
 
 function minimumFinalDepthN(state: ApplicationState): number {
   const log2Scale = state.scene.explorerScale.octave + state.scene.explorerScale.fraction;
-  return Math.min(Number.MAX_SAFE_INTEGER, Math.max(0, Math.ceil(-log2Scale)));
+  return Math.min(AUTO_TOUR_CONTROLS_MAX_DEPTH_N, Math.max(0, Math.ceil(-log2Scale)));
 }
 
 export function createExhibitUI(options: CreateExhibitUIOptions): ExhibitUI {
@@ -1014,6 +1029,30 @@ export function createExhibitUI(options: CreateExhibitUIOptions): ExhibitUI {
     element('span', undefined, 'Performance'),
     element('span', undefined, 'Fidelity'),
   );
+  const geometryPerformance = element('section', 'performance-group');
+  geometryPerformance.append(
+    element('h3', 'performance-group__title', 'Geometry detail'),
+    element(
+      'p',
+      'control-section__summary',
+      'Surface tolerance and sphere-tracing work used to resolve the implicit geometry.',
+    ),
+    advanced,
+  );
+  const transportPerformance = element('section', 'performance-group');
+  const pathTracingSection = settingsSections.get('path-tracing');
+  if (!pathTracingSection) {
+    throw new Error('Missing path-tracing control section.');
+  }
+  transportPerformance.append(
+    element('h3', 'performance-group__title', 'Light transport'),
+    element(
+      'p',
+      'control-section__summary',
+      'Path depth and clean-view filtering applied after visible geometry is stable.',
+    ),
+    pathTracingSection,
+  );
 
   const tabList = element('nav', 'tool-tabs');
   tabList.setAttribute('role', 'tablist');
@@ -1061,8 +1100,8 @@ export function createExhibitUI(options: CreateExhibitUIOptions): ExhibitUI {
   addCategory('performance', 'Performance', [
     performanceLegend,
     overallQuality.container,
-    section('path-tracing'),
-    advanced,
+    geometryPerformance,
+    transportPerformance,
   ]);
   lab.open = true;
   addCategory('render-lab', 'Render Lab', [lab]);
@@ -1212,6 +1251,11 @@ export function createExhibitUI(options: CreateExhibitUIOptions): ExhibitUI {
     denoiser.checked = state.scene.denoiserEnabled;
     guide.value = state.scene.compositionGuide;
     compositionOverlay.dataset.guide = state.scene.compositionGuide;
+    autoTourControls.setMaximumDepthN(
+      state.scene.kind === 'mandelbulb'
+        ? -MANDELBULB_LEGACY_DEPTH_FLOOR.octave
+        : AUTO_TOUR_CONTROLS_MAX_DEPTH_N,
+    );
     autoTourControls.setStartDepthN(minimumFinalDepthN(state));
     movementRate.input.value = String(state.camera.movementRate);
     setText(movementRate.output, `${state.camera.movementRate.toFixed(2)} u/s`);
@@ -1265,7 +1309,15 @@ export function createExhibitUI(options: CreateExhibitUIOptions): ExhibitUI {
       return;
     }
 
-    const modeLabel = value.mode === 'flight' ? 'Flight' : 'Converging';
+    const modeLabel = value.renderStage === 'navigating'
+      ? 'Navigating'
+      : value.renderStage === 'idle-confirming'
+        ? 'Confirming stop'
+        : value.renderStage === 'geometry-refining'
+          ? 'Refining geometry'
+          : value.renderStage === 'transport-refining'
+            ? 'Refining transport'
+            : value.mode === 'flight' ? 'Flight' : 'Converging';
     telemetry.dataset.mode = value.mode;
     telemetry.dataset.geometry = value.geometryStatus;
     setText(telemetryElements.mode, modeLabel);
@@ -1376,6 +1428,15 @@ export function createExhibitUI(options: CreateExhibitUIOptions): ExhibitUI {
     autoTourControls.setDisabled(
       rendering || renderRequestPending || recordingActive || recordActionPending,
     );
+    categoryPanels.forEach((pane, categoryId) => {
+      if (categoryId === 'animation') {
+        return;
+      }
+      pane.inert = autoTourActive;
+      pane.setAttribute('aria-disabled', String(autoTourActive));
+    });
+    freezeCameraButton.disabled = autoTourActive || !callbacks.onToggleFreeze;
+    saveButton.disabled = autoTourActive || !callbacks.onSaveImage;
     resetCameraButton.disabled = recordingActive || autoTourActive || !callbacks.onResetCamera;
     presetButtons.forEach((presetButton) => {
       presetButton.disabled = recordingActive || autoTourActive || !callbacks.onPresetSelect;
@@ -1657,7 +1718,13 @@ export function createExhibitUI(options: CreateExhibitUIOptions): ExhibitUI {
   canvas.addEventListener(
     'pointerdown',
     (event) => {
-      if (!event.shiftKey || !lab.open || !callbacks.onInspectPixel) {
+      if (
+        !event.shiftKey
+        || !lab.open
+        || !callbacks.onInspectPixel
+        || isActiveAutoTourProgress(autoTourProgress)
+        || autoTourRequestPending
+      ) {
         return;
       }
       event.preventDefault();

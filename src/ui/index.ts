@@ -1,4 +1,5 @@
 export { createExhibitUI } from './exhibit';
+export { validateAutoTourStartRequest } from './auto-tour-controls';
 export { ADVANCED_CONTROLS, CONTROL_SECTIONS } from './controls';
 export type {
   AutoTourFeatureBiasSelectionRequest,

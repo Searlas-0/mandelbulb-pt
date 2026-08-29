@@ -10,6 +10,7 @@ export type {
   CaptureOptions,
   GeometryStatus,
   RendererCamera,
+  RendererCameraBasis,
   RendererMode,
   RendererOptions,
   RendererSettings,

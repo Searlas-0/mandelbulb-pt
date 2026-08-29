@@ -287,9 +287,9 @@ class CallbackAnimationProduction<TResult> implements AnimationProductionSession
       }
 
       this.currentFrameIndex = null;
+      this.throwIfAborted();
       this.setStage('finalizing');
       const output = await this.options.callbacks.finalize(productionContext);
-      this.throwIfAborted();
       this.setStage('completed');
       return {
         status: 'completed',

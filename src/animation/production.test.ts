@@ -124,6 +124,79 @@ describe('animation production state machine', () => {
     expect(cancelled).toHaveBeenCalledOnce();
   });
 
+  it('completes when cancellation arrives while a successful finalization is pending', async () => {
+    let finishFinalization: ((output: string) => void) | undefined;
+    const finalization = new Promise<string>((resolve) => {
+      finishFinalization = resolve;
+    });
+    const cancelled = vi.fn();
+    const production = createAnimationProduction({
+      id: 'finalize-race-production',
+      plan: productionPath(),
+      callbacks: {
+        previewTransition: () => undefined,
+        settleFrame: () => undefined,
+        refineGeometry: () => undefined,
+        accumulateTransport: () => undefined,
+        encodeFrame: () => undefined,
+        finalize: () => finalization,
+        cancelled,
+      },
+    });
+    const reachedFinalization = new Promise<void>((resolve) => {
+      const unsubscribe = production.subscribe(({ stage }) => {
+        if (stage === 'finalizing') {
+          unsubscribe();
+          resolve();
+        }
+      });
+    });
+
+    const resultPromise = production.start();
+    await reachedFinalization;
+    production.cancel('late user cancellation');
+    finishFinalization?.('atomically-committed-video');
+
+    await expect(resultPromise).resolves.toEqual({
+      status: 'completed',
+      output: 'atomically-committed-video',
+      completedFrames: 3,
+      totalFrames: 3,
+    });
+    expect(production.stage).toBe('completed');
+    expect(cancelled).not.toHaveBeenCalled();
+  });
+
+  it('completes when cancellation is raised immediately after the finalizer commits', async () => {
+    const cancelled = vi.fn();
+    const production: AnimationProductionSession<string> = createAnimationProduction<string>({
+      id: 'committed-finalize-production',
+      plan: productionPath(),
+      callbacks: {
+        previewTransition: () => undefined,
+        settleFrame: () => undefined,
+        refineGeometry: () => undefined,
+        accumulateTransport: () => undefined,
+        encodeFrame: () => undefined,
+        finalize: () => {
+          const committedOutput = 'atomically-committed-video';
+          production.cancel('post-commit cancellation');
+          return committedOutput;
+        },
+        cancelled,
+      },
+    });
+
+    await expect(production.start()).resolves.toEqual({
+      status: 'completed',
+      output: 'atomically-committed-video',
+      completedFrames: 3,
+      totalFrames: 3,
+    });
+    expect(production.stage).toBe('completed');
+    expect(cancelled).not.toHaveBeenCalled();
+  });
+
   it('reports callback failures without converting them to cancellation', async () => {
     const failed = vi.fn();
     const production = createAnimationProduction({

@@ -302,8 +302,10 @@ function createActionButtons(
     }
   } else if (manifest.state === 'draft' || manifest.state === 'interrupted') {
     if (availableActions.retry !== undefined) {
-      const visibleLabel = manifest.state === 'draft' ? 'Render' : 'Retry';
-      const accessibleLabel = manifest.state === 'draft' ? 'Start rendering' : 'Retry rendering';
+      const visibleLabel = manifest.state === 'draft' ? 'Render' : 'Restart';
+      const accessibleLabel = manifest.state === 'draft'
+        ? 'Start rendering'
+        : 'Restart the saved deterministic camera path';
       buttons.push(actionButton(
         ownerDocument,
         manifest,

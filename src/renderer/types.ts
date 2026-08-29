@@ -17,6 +17,13 @@ export type { RendererMode, Vec3 } from '../state/types';
 
 export type RendererCamera = Readonly<CameraState>;
 
+/** Optional direct view basis for exact-camera playback, including cinematic roll. */
+export interface RendererCameraBasis {
+  readonly forward: Vec3;
+  readonly right: Vec3;
+  readonly up: Vec3;
+}
+
 /**
  * Structural renderer boundary. The application RenderSettings object can be
  * passed directly without coupling the GPU layer to the state store.
@@ -26,6 +33,8 @@ export type RendererScene = Readonly<SceneState>;
 
 export interface RenderRequest {
   readonly camera: RendererCamera;
+  /** Overrides the orientation derived from the roll-free legacy orbit camera. */
+  readonly viewBasis?: RendererCameraBasis;
   readonly settings: RendererSettings;
   readonly scene: RendererScene;
   readonly mode: RendererMode;
