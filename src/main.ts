@@ -10,6 +10,7 @@ import {
   MIN_LOG2_DISTANCE,
   scaleVec3,
   subtractVec3,
+  type CameraBindingAction,
   type CameraMovementConstraintContext,
 } from './camera';
 import {
@@ -36,6 +37,7 @@ import {
   binaryScaleLog2,
   computeRenderResolution,
   createStateFromPreset,
+  nearestFlightRenderScale,
   RenderModeController,
   stepFlightRenderScale,
   type FlightRenderScale,
@@ -75,6 +77,7 @@ let renderInFlight = false;
 let renderRequested = true;
 let capturePaused = false;
 let gpuPaused = false;
+let panelActive = false;
 let disposed = false;
 let lastFrameAt = performance.now();
 let smoothedFrameMs = 0;
@@ -175,11 +178,44 @@ const ui = createExhibitUI({
     onCinematicSpeedChange(speed): void {
       cameraController.setCinematicMasterSpeed(speed);
     },
+    onControlPreferencesChange(patch): void {
+      if (patch.movementRate !== undefined) {
+        cameraController.setMovementRate(patch.movementRate);
+      }
+      if (patch.lookSensitivity !== undefined) {
+        cameraController.setLookSensitivity(patch.lookSensitivity);
+      }
+      if (patch.wheelSensitivity !== undefined) {
+        cameraController.setWheelDollySensitivity(patch.wheelSensitivity);
+      }
+      if (patch.keyBindings !== undefined) {
+        Object.entries(patch.keyBindings).forEach(([action, code]) => {
+          if (code !== undefined) {
+            cameraController.setKeyBinding(action as CameraBindingAction, code);
+          }
+        });
+      }
+    },
+    onPerformancePreferencesChange(patch): void {
+      if (patch.quality === undefined) {
+        return;
+      }
+      const quality = Math.min(1, Math.max(0, patch.quality));
+      flightScale = nearestFlightRenderScale(1 / 3 + quality * 2 / 3);
+      store.patchSettings({
+        maxIterations: Math.round(16 + quality * 112),
+        maxSteps: Math.round(64 + quality * 384),
+        maxBounces: Math.round(1 + quality * 7),
+        hitEpsilon: 10 ** (-2 - quality * 3),
+      });
+      markInteraction();
+    },
     onRenderAnimation: renderAnimation,
     onCancelAnimation: cancelAnimation,
     onInteractionEnd: scheduleFrame,
-    onPanelVisibilityChange(): void {
-      scheduleFrame();
+    onPanelVisibilityChange(open): void {
+      panelActive = open;
+      markInteraction();
     },
   },
 });
@@ -354,6 +390,9 @@ async function renderFrame(timestamp: number): Promise<void> {
 
   try {
     cameraController.update(deltaSeconds);
+    if (panelActive) {
+      modeController.markInteraction(timestamp);
+    }
     const modeUpdate = modeController.update(timestamp);
     if (modeUpdate.resetAccumulation) {
       activeRenderer.invalidate();

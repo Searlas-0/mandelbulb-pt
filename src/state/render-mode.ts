@@ -1,7 +1,7 @@
 import { cloneSettings } from './settings';
 import type { RendererMode, RenderSettings } from './types';
 
-export const DEFAULT_SETTLE_DELAY_MS = 150;
+export const DEFAULT_SETTLE_DELAY_MS = 500;
 export const FLIGHT_HIT_EPSILON = 0.003;
 
 export interface RenderModeUpdate {

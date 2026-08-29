@@ -34,6 +34,31 @@ export type CameraChangeKind =
 
 export type CameraControlProfile = 'explorer' | 'cinematic-recording';
 
+export type CameraBindingAction =
+  | 'forward'
+  | 'backward'
+  | 'left'
+  | 'right'
+  | 'up'
+  | 'down'
+  | 'freeze'
+  | 'reset'
+  | 'resolvePrecision';
+
+export type CameraKeyBindings = Readonly<Record<CameraBindingAction, string>>;
+
+export const DEFAULT_CAMERA_KEY_BINDINGS: CameraKeyBindings = {
+  forward: 'KeyW',
+  backward: 'KeyS',
+  left: 'KeyA',
+  right: 'KeyD',
+  up: 'KeyE',
+  down: 'KeyQ',
+  freeze: 'KeyF',
+  reset: 'KeyR',
+  resolvePrecision: 'KeyG',
+};
+
 export interface GamepadButtonLike {
   readonly value: number;
   readonly pressed?: boolean;
@@ -62,6 +87,7 @@ export interface CameraControllerOptions extends LogDollyBounds {
   onInteraction?: () => void;
   onFreezeChange?: (frozen: boolean) => void;
   onPointerLockChange?: (locked: boolean) => void;
+  onResolvePrecision?: () => void;
   /**
    * When supplied, scale gestures are delegated to the V2 scene/explorer
    * state and legacy orbit dolly is bypassed.
@@ -90,6 +116,7 @@ export interface CameraControllerOptions extends LogDollyBounds {
   enableGamepad?: boolean;
   getGamepads?: () => readonly (GamepadLike | null)[];
   cinematicMasterSpeed?: number;
+  keyBindings?: Partial<CameraKeyBindings>;
 }
 
 export interface CameraMovementConstraintContext {
@@ -100,17 +127,7 @@ export interface CameraMovementConstraintContext {
 
 type DragMode = 'orbit' | 'pan';
 
-const MOVEMENT_CODES = new Set([
-  'KeyW',
-  'KeyA',
-  'KeyS',
-  'KeyD',
-  'KeyQ',
-  'KeyE',
-  'ArrowUp',
-  'ArrowDown',
-  'ArrowLeft',
-  'ArrowRight',
+const MODIFIER_CODES = new Set([
   'ShiftLeft',
   'ShiftRight',
   'ControlLeft',
@@ -152,15 +169,18 @@ export function isEditableTarget(target: EventTarget | null): boolean {
   );
 }
 
-export function cameraMovementFromKeys(keys: ReadonlySet<string>): CameraMovement {
+export function cameraMovementFromKeys(
+  keys: ReadonlySet<string>,
+  bindings: CameraKeyBindings = DEFAULT_CAMERA_KEY_BINDINGS,
+): CameraMovement {
   return {
     right:
-      Number(keys.has('KeyD') || keys.has('ArrowRight'))
-      - Number(keys.has('KeyA') || keys.has('ArrowLeft')),
+      Number(keys.has(bindings.right) || keys.has('ArrowRight'))
+      - Number(keys.has(bindings.left) || keys.has('ArrowLeft')),
     forward:
-      Number(keys.has('KeyW') || keys.has('ArrowUp'))
-      - Number(keys.has('KeyS') || keys.has('ArrowDown')),
-    up: Number(keys.has('KeyE')) - Number(keys.has('KeyQ')),
+      Number(keys.has(bindings.forward) || keys.has('ArrowUp'))
+      - Number(keys.has(bindings.backward) || keys.has('ArrowDown')),
+    up: Number(keys.has(bindings.up)) - Number(keys.has(bindings.down)),
   };
 }
 
@@ -271,16 +291,17 @@ export class CameraController {
   private readonly onInteraction: () => void;
   private readonly onFreezeChange: (frozen: boolean) => void;
   private readonly onPointerLockChange: (locked: boolean) => void;
+  private readonly onResolvePrecision: () => void;
   private readonly onScaleGesture: ((gesture: CameraScaleGesture) => void) | null;
   private readonly constrainMovement: CameraControllerOptions['constrainMovement'];
   private readonly orbitDegreesPerPixel: number;
-  private readonly lookDegreesPerPixel: number;
+  private lookDegreesPerPixel: number;
   private readonly gamepadLookDegreesPerSecond: number;
   private readonly gamepadDollyOctavesPerSecond: number;
   private readonly gamepadDeadzone: number;
   private readonly gamepadSmoothingSeconds: number;
   private readonly wheelPixelsPerOctave: number;
-  private readonly wheelDollySpeedMultiplier: number;
+  private wheelDollySpeedMultiplier: number;
   private readonly dollySensitivity: number | null;
   private readonly shiftSpeedMultiplier: number;
   private readonly enablePointerLock: boolean;
@@ -305,6 +326,7 @@ export class CameraController {
   private cinematicPendingPitch = 0;
   private cinematicPendingScale = 0;
   private cinematicAcceptingInput = true;
+  private keyBindings: CameraKeyBindings;
   private frozen = false;
   private disposed = false;
 
@@ -319,6 +341,7 @@ export class CameraController {
     this.onInteraction = options.onInteraction ?? (() => undefined);
     this.onFreezeChange = options.onFreezeChange ?? (() => undefined);
     this.onPointerLockChange = options.onPointerLockChange ?? (() => undefined);
+    this.onResolvePrecision = options.onResolvePrecision ?? (() => undefined);
     this.onScaleGesture = options.onScaleGesture ?? null;
     this.constrainMovement = options.constrainMovement;
     this.wheelScaleBehavior = options.wheelScaleBehavior ?? 'shrink-explorer';
@@ -346,6 +369,7 @@ export class CameraController {
       return navigator.getGamepads();
     });
     this.cinematicMasterSpeed = finiteClamped(options.cinematicMasterSpeed ?? 1, 0.1, 3);
+    this.keyBindings = { ...DEFAULT_CAMERA_KEY_BINDINGS, ...options.keyBindings };
     this.dollyBounds = {
       minLog2Distance: options.minLog2Distance,
       maxLog2Distance: options.maxLog2Distance,
@@ -400,6 +424,34 @@ export class CameraController {
 
   setCinematicMasterSpeed(value: number): void {
     this.cinematicMasterSpeed = finiteClamped(value, 0.1, 3);
+  }
+
+  setLookSensitivity(degreesPerPixel: number): void {
+    this.lookDegreesPerPixel = finiteClamped(degreesPerPixel, 0.01, 0.5);
+  }
+
+  setWheelDollySensitivity(speedMultiplier: number): void {
+    this.wheelDollySpeedMultiplier = finiteClamped(speedMultiplier, 0.01, 2);
+  }
+
+  setMovementRate(worldUnitsPerSecond: number): void {
+    const safeRate = finiteClamped(worldUnitsPerSecond, 0.001, 16);
+    const next = adjustCameraMovementRate(
+      this.camera,
+      Math.log2(safeRate / this.camera.movementRate),
+    );
+    if (!cameraStatesEqual(next, this.camera)) {
+      this.camera = next;
+      this.emitChange('speed');
+    }
+  }
+
+  setKeyBinding(action: CameraBindingAction, code: string): void {
+    if (!code || !Object.hasOwn(DEFAULT_CAMERA_KEY_BINDINGS, action)) {
+      return;
+    }
+    this.keyBindings = { ...this.keyBindings, [action]: code };
+    this.pressedKeys.clear();
   }
 
   beginCinematicSettling(): void {
@@ -549,7 +601,7 @@ export class CameraController {
       this.gamepadSmoothingSeconds,
     );
     const gamepadInput = this.smoothedGamepadInput;
-    const keyboardMovement = cameraMovementFromKeys(this.pressedKeys);
+    const keyboardMovement = cameraMovementFromKeys(this.pressedKeys, this.keyBindings);
     let next = this.camera;
     let kind: CameraChangeKind | null = null;
     let scaleGestureEmitted = false;
@@ -619,7 +671,7 @@ export class CameraController {
   }
 
   private updateCinematic(duration: number, gamepad: GamepadCameraInput): boolean {
-    const keyboard = cameraMovementFromKeys(this.pressedKeys);
+    const keyboard = cameraMovementFromKeys(this.pressedKeys, this.keyBindings);
     const movementTarget: CameraMovement = {
       right: finiteClamped(keyboard.right + gamepad.right, -1, 1),
       forward: finiteClamped(keyboard.forward + gamepad.forward, -1, 1),
@@ -1041,7 +1093,13 @@ export class CameraController {
       return;
     }
 
-    if (event.code === 'KeyF' && !event.repeat) {
+    if (event.code === this.keyBindings.resolvePrecision && !event.repeat) {
+      this.onResolvePrecision();
+      event.preventDefault();
+      return;
+    }
+
+    if (event.code === this.keyBindings.freeze && !event.repeat) {
       this.setFrozen(!this.frozen);
       event.preventDefault();
       return;
@@ -1056,14 +1114,26 @@ export class CameraController {
       return;
     }
 
-    if (event.code === 'KeyR' && !event.repeat) {
+    if (event.code === this.keyBindings.reset && !event.repeat) {
       this.onInteraction();
       this.reset();
       event.preventDefault();
       return;
     }
 
-    if (MOVEMENT_CODES.has(event.code)) {
+    const isMovementCode = (
+      event.code === this.keyBindings.forward
+      || event.code === this.keyBindings.backward
+      || event.code === this.keyBindings.left
+      || event.code === this.keyBindings.right
+      || event.code === this.keyBindings.up
+      || event.code === this.keyBindings.down
+      || event.code === 'ArrowUp'
+      || event.code === 'ArrowDown'
+      || event.code === 'ArrowLeft'
+      || event.code === 'ArrowRight'
+    );
+    if (isMovementCode || MODIFIER_CODES.has(event.code)) {
       this.pressedKeys.add(event.code);
       this.onInteraction();
       event.preventDefault();

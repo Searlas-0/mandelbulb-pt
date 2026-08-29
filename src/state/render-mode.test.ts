@@ -7,7 +7,7 @@ import {
 } from './render-mode';
 
 describe('render mode policy', () => {
-  it('enters flight immediately and settles after 150 ms exactly once', () => {
+  it('enters flight immediately and confirms a stop for 500 ms exactly once', () => {
     let now = 1_000;
     const controller = new RenderModeController({ now: () => now });
 
@@ -18,14 +18,14 @@ describe('render mode policy', () => {
       resetAccumulation: true,
     });
 
-    now = 1_149;
+    now = 1_499;
     expect(controller.update()).toEqual({
       mode: 'flight',
       changed: false,
       resetAccumulation: false,
     });
 
-    now = 1_150;
+    now = 1_500;
     expect(controller.update()).toEqual({
       mode: 'converging',
       changed: true,
@@ -42,8 +42,8 @@ describe('render mode policy', () => {
     const controller = new RenderModeController();
     controller.markInteraction(100);
     expect(controller.markInteraction(200).changed).toBe(false);
-    expect(controller.update(349).mode).toBe('flight');
-    expect(controller.update(350).mode).toBe('converging');
+    expect(controller.update(699).mode).toBe('flight');
+    expect(controller.update(700).mode).toBe('converging');
   });
 
   it('uses coarse one-bounce geometry only in flight', () => {

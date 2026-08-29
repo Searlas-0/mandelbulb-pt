@@ -12,6 +12,7 @@ import type {
   OfflineResolutionId,
   WebMEncodingProgress,
 } from '../offline';
+import type { CameraKeyBindings } from '../camera';
 
 export type ProceduralShotKind = 'zoom' | 'orbit' | 'pan';
 
@@ -49,6 +50,18 @@ export type AnimationVideoSource =
       readonly filename?: string;
     };
 
+export interface CameraControlPreferences {
+  readonly movementRate: number;
+  readonly lookSensitivity: number;
+  readonly wheelSensitivity: number;
+  readonly keyBindings: Partial<CameraKeyBindings>;
+}
+
+export interface PerformancePreferences {
+  /** Normalized performance-to-fidelity control, where 0 is fastest and 1 is finest. */
+  readonly quality: number;
+}
+
 export type ExhibitOverlay =
   | { kind: 'hidden' }
   | {
@@ -72,6 +85,8 @@ export interface ExhibitUICallbacks {
   onStartRecording?: () => void | Promise<void>;
   onStopRecording?: () => void | Promise<void>;
   onCinematicSpeedChange?: (speed: number) => void;
+  onControlPreferencesChange?: (patch: Partial<CameraControlPreferences>) => void;
+  onPerformancePreferencesChange?: (patch: Partial<PerformancePreferences>) => void;
   onRenderAnimation?: (request: AnimationStudioRenderRequest) => void | Promise<void>;
   onCancelAnimation?: () => void;
   onInteractionStart?: () => void;

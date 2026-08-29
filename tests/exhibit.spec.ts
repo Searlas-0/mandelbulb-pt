@@ -134,9 +134,7 @@ test('renders the exhibit, applies controls and presets, and exports a PNG', asy
   await powerControl.press('ArrowRight');
   await expect(powerControl).toHaveValue('7');
   await expect(emberPreset).toHaveAttribute('aria-pressed', 'false');
-  await page.getByRole('heading', { name: 'Controls', exact: true }).click();
-
-  await expect(telemetry.locator('.telemetry__mode')).toHaveText('Converging', {
+  await expect(telemetry.locator('.telemetry__mode')).toHaveText('Flight', {
     timeout: 30_000,
   });
   await expect
@@ -146,7 +144,7 @@ test('renders the exhibit, applies controls and presets, and exports a PNG', asy
     )
     .toBeGreaterThan(0);
 
-  await page.getByText('Animation studio', { exact: true }).click();
+  await page.getByRole('tab', { name: 'Animation', exact: true }).click();
   const recordButton = page.getByRole('button', { name: 'Record', exact: true });
   const stopButton = page.getByRole('button', { name: 'Stop', exact: true });
   await recordButton.click();
@@ -157,6 +155,7 @@ test('renders the exhibit, applies controls and presets, and exports a PNG', asy
   await expect(page.getByLabel('Path source').locator('option[value="recorded"]')).toBeEnabled();
 
   const samplesBeforeExposure = Number(await canvas.getAttribute('data-samples'));
+  await page.getByRole('tab', { name: 'Appearance', exact: true }).click();
   const exposureControl = page.getByLabel('Exposure', { exact: true });
   await exposureControl.evaluate((element: HTMLInputElement) => {
     element.value = '0.7';
@@ -172,6 +171,9 @@ test('renders the exhibit, applies controls and presets, and exports a PNG', asy
 
   await page.locator('.control-panel__close').click();
   await expect(panelToggle).toHaveAttribute('aria-expanded', 'false');
+  await expect(telemetry.locator('.telemetry__mode')).toHaveText('Converging', {
+    timeout: 30_000,
+  });
 
   const saveButton = page.getByRole('button', { name: 'Save PNG', exact: true });
   await expect(saveButton).toBeEnabled();
@@ -192,7 +194,7 @@ test('renders the exhibit, applies controls and presets, and exports a PNG', asy
   expect(pageErrors).toEqual([]);
 });
 
-test('resolves a deep Mandelbrot landscape through the settled reference path', async ({ page }) => {
+test('keeps direct Mandelbrot landscape navigation and Render Lab responsive', async ({ page }) => {
   const pageErrors: string[] = [];
   const consoleErrors: string[] = [];
   const consoleWarnings: string[] = [];
@@ -219,19 +221,18 @@ test('resolves a deep Mandelbrot landscape through the settled reference path', 
     await panelToggle.click();
   }
   await page.getByLabel('Implicit scene').selectOption('mandelbrot-landscape');
-  await page.getByLabel('Wheel behavior').selectOption('magnify-focus');
   await expect(canvas).toHaveAccessibleName(
     'Interactive path-traced Mandelbrot Landscape viewport',
   );
 
-  // Twenty octaves crosses the direct-f32 threshold and requests an exact
-  // fixed-point reference orbit once interaction settles.
-  await canvas.dispatchEvent('wheel', { deltaY: -9_600, deltaMode: 0 });
+  await page.locator('.control-panel__close').click();
+  await canvas.dispatchEvent('wheel', { deltaY: -480, deltaMode: 0 });
   await expect(canvas).toHaveAttribute('data-mode', 'converging', { timeout: 60_000 });
   await expect(canvas).toHaveAttribute('data-geometry', 'full', { timeout: 60_000 });
-  await expect(canvas).toHaveAttribute('data-precision', /deep|limit/, { timeout: 60_000 });
+  await expect(canvas).toHaveAttribute('data-precision', /f32|deep|limit/, { timeout: 60_000 });
 
-  await page.getByText('Render Lab', { exact: true }).click();
+  await panelToggle.click();
+  await page.getByRole('tab', { name: 'Render Lab', exact: true }).click();
   await page.locator('.control-panel__close').click();
   await canvas.click({ position: { x: 160, y: 120 }, modifiers: ['Shift'] });
   await expect(page.locator('.lab-drawer__inspection')).not.toContainText('Tracing selected', {

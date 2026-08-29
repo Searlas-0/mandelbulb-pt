@@ -3,6 +3,7 @@ import {
   applyRadialDeadzone,
   CameraController,
   cameraMovementFromKeys,
+  DEFAULT_CAMERA_KEY_BINDINGS,
   isEditableTarget,
   mapGamepadCameraInput,
   smoothGamepadCameraInput,
@@ -195,6 +196,10 @@ describe('keyboard and gamepad policy', () => {
       forward: 0,
       up: -1,
     });
+    expect(cameraMovementFromKeys(
+      new Set(['KeyI', 'KeyJ']),
+      { ...DEFAULT_CAMERA_KEY_BINDINGS, forward: 'KeyI', left: 'KeyJ' },
+    )).toEqual({ right: -1, forward: 1, up: 0 });
   });
 
   it('guards shortcuts while a form control or editable element has focus', () => {

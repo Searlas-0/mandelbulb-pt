@@ -75,13 +75,20 @@ export class ApplicationStateStore {
     }
 
     const previous = cloneApplicationState(this.current);
+    const poseChanged =
+      this.current.camera.yawDegrees !== nextCamera.yawDegrees
+      || this.current.camera.pitchDegrees !== nextCamera.pitchDegrees
+      || this.current.camera.log2Distance !== nextCamera.log2Distance
+      || this.current.camera.pivot.some(
+        (component, index) => component !== nextCamera.pivot[index],
+      );
     this.current = {
       settings: cloneSettings(this.current.settings),
       camera: nextCamera,
       scene: cloneScene(this.current.scene),
       activePreset: null,
     };
-    this.emit(previous, 'camera', 'geometry');
+    this.emit(previous, 'camera', poseChanged ? 'geometry' : 'none');
     return true;
   }
 

@@ -1,6 +1,12 @@
 import { PRESET_LIST } from '../state';
 import { MAX_PROCEDURAL_SHOT_DURATION_SECONDS } from '../animation';
 import {
+  DEFAULT_CAMERA_KEY_BINDINGS,
+  getCameraPose,
+  wrapDegrees,
+  type CameraBindingAction,
+} from '../camera';
+import {
   OFFLINE_QUALITY_PRESETS,
   OFFLINE_RESOLUTIONS,
 } from '../offline';
@@ -32,6 +38,12 @@ import type {
 
 interface NumericBinding {
   definition: NumericControlDefinition;
+  input: HTMLInputElement;
+  output: HTMLOutputElement;
+}
+
+interface PreferenceRange {
+  container: HTMLElement;
   input: HTMLInputElement;
   output: HTMLOutputElement;
 }
@@ -120,6 +132,15 @@ function setText(target: HTMLElement, value: string): void {
   }
 }
 
+function formatKeyCode(code: string): string {
+  return code
+    .replace(/^Key/, '')
+    .replace(/^Digit/, '')
+    .replace('Arrow', 'Arrow ')
+    .replace('Control', 'Ctrl ')
+    .replace('Shift', 'Shift ');
+}
+
 function addLabeledValue(
   list: HTMLDListElement,
   label: string,
@@ -165,6 +186,39 @@ function createNumericControl(
   row.append(heading, input, help);
   bindings.push({ definition, input, output });
   return row;
+}
+
+function createPreferenceRange(options: {
+  id: string;
+  label: string;
+  help: string;
+  min: number;
+  max: number;
+  step: number;
+  value: number;
+  format: (value: number) => string;
+}): PreferenceRange {
+  const container = element('div', 'control');
+  const heading = element('div', 'control__heading');
+  const label = element('label', 'control__label', options.label);
+  label.htmlFor = options.id;
+  const output = element(
+    'output',
+    'control__value',
+    options.format(options.value),
+  ) as HTMLOutputElement;
+  output.htmlFor.add(options.id);
+  heading.append(label, output);
+
+  const input = element('input', 'control__range') as HTMLInputElement;
+  input.id = options.id;
+  input.type = 'range';
+  input.min = String(options.min);
+  input.max = String(options.max);
+  input.step = String(options.step);
+  input.value = String(options.value);
+  container.append(heading, input, element('p', 'control__help', options.help));
+  return { container, input, output };
 }
 
 function createPaletteControls(colorInputs: HTMLInputElement[]): HTMLElement {
@@ -258,10 +312,13 @@ function createCameraHelp(): HTMLDetailsElement {
     ['Pointer lock', 'Click viewport'],
     ['Look', 'Mouse'],
     ['Dolly', 'Wheel · LT / RT'],
+    ['Base speed', 'Shift + wheel'],
+    ['Steady dolly', 'Ctrl + wheel'],
     ['Move', 'W A S D'],
     ['Down / up', 'Q / E · LB / RB'],
     ['Freeze', 'F · gamepad A'],
     ['Reset view', 'R'],
+    ['Resolve deeper', 'G at frontier'],
   ];
   entries.forEach(([term, description]) => {
     list.append(
@@ -704,10 +761,10 @@ export function createExhibitUI(options: CreateExhibitUIOptions): ExhibitUI {
   sceneGrid.append(sceneKindLabel, lightingLabel);
   sceneSection.append(sceneHeading, sceneHint, sceneGrid);
 
-  const form = element('form', 'settings-form') as HTMLFormElement;
-  form.noValidate = true;
+  const settingsSections = new Map<string, HTMLFieldSetElement>();
   CONTROL_SECTIONS.forEach((section) => {
-    form.append(
+    settingsSections.set(
+      section.id,
       createSection(
         section.title,
         section.summary,
@@ -734,7 +791,6 @@ export function createExhibitUI(options: CreateExhibitUIOptions): ExhibitUI {
     advancedBody.append(createNumericControl(control, numericBindings));
   });
   advanced.append(advancedBody);
-  form.append(advanced);
 
   const lab = element('details', 'lab-drawer') as HTMLDetailsElement;
   lab.append(element('summary', 'lab-drawer__summary', 'Render Lab'));
@@ -787,10 +843,186 @@ export function createExhibitUI(options: CreateExhibitUIOptions): ExhibitUI {
   const pixelInspection = element('pre', 'lab-drawer__inspection', 'No pixel selected.');
   labBody.append(labViewLabel, denoiserLabel, guideLabel, pixelInspection);
   lab.append(labBody);
-  form.append(lab);
 
   const animationStudio = createAnimationStudio();
-  panelScroll.append(presetSection, sceneSection, form, animationStudio.container);
+  const controlsIntroduction = element(
+    'p',
+    'control-panel__section-summary',
+    'Direct fixed-FOV flight controls. Shift + wheel changes base speed; Ctrl holds the view axis steady while dollying.',
+  );
+  const movementRate = createPreferenceRange({
+    id: 'control-movement-rate',
+    label: 'Base movement speed',
+    help: 'World units per second before the distance-field proximity multiplier is applied.',
+    min: 0.01,
+    max: 2,
+    step: 0.01,
+    value: initialState.camera.movementRate,
+    format: (value) => `${value.toFixed(2)} u/s`,
+  });
+  const lookSensitivity = createPreferenceRange({
+    id: 'control-look-sensitivity',
+    label: 'Mouse look sensitivity',
+    help: 'Angular camera response. Recording mode still applies its cinematic lag filter.',
+    min: 0.01,
+    max: 0.35,
+    step: 0.01,
+    value: 0.12,
+    format: (value) => `${value.toFixed(2)}°/px`,
+  });
+  const wheelSensitivity = createPreferenceRange({
+    id: 'control-wheel-sensitivity',
+    label: 'Dolly sensitivity',
+    help: 'Physical distance per wheel stop relative to the base movement speed.',
+    min: 0.02,
+    max: 0.8,
+    step: 0.01,
+    value: 0.22,
+    format: (value) => `${value.toFixed(2)}×`,
+  });
+  const keyBindingGrid = element('div', 'key-bindings');
+  keyBindingGrid.append(element('h3', 'key-bindings__heading', 'Key bindings'));
+  const bindingEntries: readonly [CameraBindingAction, string][] = [
+    ['forward', 'Move forward'],
+    ['backward', 'Move backward'],
+    ['left', 'Move left'],
+    ['right', 'Move right'],
+    ['up', 'Move up'],
+    ['down', 'Move down'],
+    ['freeze', 'Freeze camera'],
+    ['reset', 'Reset view'],
+    ['resolvePrecision', 'Resolve deeper'],
+  ];
+  bindingEntries.forEach(([action, labelText]) => {
+    const row = element('div', 'key-bindings__row');
+    const label = element('span', 'key-bindings__label', labelText);
+    const binding = button(
+      'key-bindings__button',
+      formatKeyCode(DEFAULT_CAMERA_KEY_BINDINGS[action]),
+    );
+    binding.dataset.bindingAction = action;
+    binding.dataset.currentCode = DEFAULT_CAMERA_KEY_BINDINGS[action];
+    binding.addEventListener('click', () => {
+      binding.dataset.listening = 'true';
+      setText(binding, 'Press a key…');
+    }, listenerOptions);
+    binding.addEventListener('keydown', (event) => {
+      if (binding.dataset.listening !== 'true' || event.code === 'Tab') {
+        return;
+      }
+      event.preventDefault();
+      if (event.code === 'Escape') {
+        delete binding.dataset.listening;
+        setText(binding, formatKeyCode(binding.dataset.currentCode ?? ''));
+        return;
+      }
+      delete binding.dataset.listening;
+      binding.dataset.currentCode = event.code;
+      setText(binding, formatKeyCode(event.code));
+      callbacks.onControlPreferencesChange?.({
+        keyBindings: { [action]: event.code },
+      });
+    }, listenerOptions);
+    row.append(label, binding);
+    keyBindingGrid.append(row);
+  });
+  const helperToggles = element('div', 'scene-mode__grid');
+  const reticleLabel = element('label', 'scene-mode__check');
+  const reticleEnabled = element('input') as HTMLInputElement;
+  reticleEnabled.type = 'checkbox';
+  reticleLabel.append(reticleEnabled, element('span', undefined, 'Center point reticle'));
+  const orientationLabel = element('label', 'scene-mode__check');
+  const orientationEnabled = element('input') as HTMLInputElement;
+  orientationEnabled.type = 'checkbox';
+  orientationLabel.append(orientationEnabled, element('span', undefined, 'Yaw / pitch compass'));
+  helperToggles.append(reticleLabel, orientationLabel);
+
+  const overallQuality = createPreferenceRange({
+    id: 'performance-overall-quality',
+    label: 'Overall quality',
+    help: 'Left prioritizes response; right raises geometry depth, ray-march work, and light transport together.',
+    min: 0,
+    max: 1,
+    step: 0.05,
+    value: 0.55,
+    format: (value) => `${Math.round(value * 100)}% fidelity`,
+  });
+  const performanceLegend = element('div', 'performance-direction');
+  performanceLegend.append(
+    element('span', undefined, 'Performance'),
+    element('span', undefined, 'Fidelity'),
+  );
+
+  const tabList = element('nav', 'tool-tabs');
+  tabList.setAttribute('role', 'tablist');
+  tabList.setAttribute('aria-label', 'Explorer tools');
+  const categoryViewport = element('div', 'tool-panes');
+  const categoryButtons = new Map<string, HTMLButtonElement>();
+  const categoryPanels = new Map<string, HTMLElement>();
+  const addCategory = (
+    id: string,
+    label: string,
+    children: readonly Node[],
+  ): void => {
+    const tab = button('tool-tabs__tab', label);
+    tab.id = `tool-tab-${id}`;
+    tab.setAttribute('role', 'tab');
+    tab.setAttribute('aria-controls', `tool-pane-${id}`);
+    const pane = element('section', 'tool-pane');
+    pane.id = `tool-pane-${id}`;
+    pane.dataset.category = id;
+    pane.setAttribute('role', 'tabpanel');
+    pane.setAttribute('aria-labelledby', tab.id);
+    pane.append(...children);
+    tabList.append(tab);
+    categoryViewport.append(pane);
+    categoryButtons.set(id, tab);
+    categoryPanels.set(id, pane);
+  };
+  const section = (id: string): HTMLFieldSetElement => {
+    const result = settingsSections.get(id);
+    if (!result) {
+      throw new Error(`Missing control section: ${id}`);
+    }
+    return result;
+  };
+  addCategory('scene', 'Scene', [presetSection, sceneSection, section('shape')]);
+  addCategory('appearance', 'Appearance', [section('lighting'), section('optics')]);
+  addCategory('controls', 'Controls', [
+    controlsIntroduction,
+    movementRate.container,
+    lookSensitivity.container,
+    wheelSensitivity.container,
+    keyBindingGrid,
+    helperToggles,
+  ]);
+  addCategory('performance', 'Performance', [
+    performanceLegend,
+    overallQuality.container,
+    section('path-tracing'),
+    advanced,
+  ]);
+  lab.open = true;
+  addCategory('render-lab', 'Render Lab', [lab]);
+  animationStudio.container.open = true;
+  addCategory('animation', 'Animation', [animationStudio.container]);
+
+  const selectCategory = (id: string): void => {
+    categoryButtons.forEach((tab, categoryId) => {
+      const selected = categoryId === id;
+      tab.setAttribute('aria-selected', String(selected));
+      tab.tabIndex = selected ? 0 : -1;
+      const pane = categoryPanels.get(categoryId);
+      if (pane) {
+        pane.hidden = !selected;
+      }
+    });
+  };
+  categoryButtons.forEach((tab, id) => {
+    tab.addEventListener('click', () => selectCategory(id), listenerOptions);
+  });
+  selectCategory('scene');
+  panelScroll.append(tabList, categoryViewport);
 
   const panelFooter = element('footer', 'control-panel__footer');
   const resetPresetButton = button('button button--quiet control-panel__reset-preset', 'Reset preset');
@@ -830,6 +1062,15 @@ export function createExhibitUI(options: CreateExhibitUIOptions): ExhibitUI {
   const compositionOverlay = element('div', 'composition-guide');
   compositionOverlay.dataset.guide = 'none';
   compositionOverlay.setAttribute('aria-hidden', 'true');
+  const reticleOverlay = element('div', 'camera-reticle');
+  reticleOverlay.hidden = true;
+  reticleOverlay.setAttribute('aria-hidden', 'true');
+  const orientationOverlay = element('div', 'orientation-compass');
+  orientationOverlay.hidden = true;
+  orientationOverlay.setAttribute('aria-hidden', 'true');
+  const orientationYaw = element('span', 'orientation-compass__yaw', 'Yaw +0.0°');
+  const orientationPitch = element('span', 'orientation-compass__pitch', 'Pitch +0.0°');
+  orientationOverlay.append(orientationYaw, orientationPitch);
   const overlay = createOverlay();
   const liveRegion = element('div', 'visually-hidden');
   liveRegion.setAttribute('role', 'status');
@@ -842,6 +1083,8 @@ export function createExhibitUI(options: CreateExhibitUIOptions): ExhibitUI {
     telemetry,
     cameraHelp,
     compositionOverlay,
+    reticleOverlay,
+    orientationOverlay,
     backdrop,
     panel,
     overlay.container,
@@ -895,6 +1138,23 @@ export function createExhibitUI(options: CreateExhibitUIOptions): ExhibitUI {
     denoiser.checked = state.scene.denoiserEnabled;
     guide.value = state.scene.compositionGuide;
     compositionOverlay.dataset.guide = state.scene.compositionGuide;
+    movementRate.input.value = String(state.camera.movementRate);
+    setText(movementRate.output, `${state.camera.movementRate.toFixed(2)} u/s`);
+    const pose = getCameraPose(state.camera);
+    const toCenterLength = Math.hypot(...pose.position);
+    if (toCenterLength > 0) {
+      const centerDirection = pose.position.map(
+        (component) => -component / toCenterLength,
+      ) as [number, number, number];
+      const viewYaw = Math.atan2(pose.forward[1], pose.forward[0]) * 180 / Math.PI;
+      const centerYaw = Math.atan2(centerDirection[1], centerDirection[0]) * 180 / Math.PI;
+      const viewPitch = Math.asin(pose.forward[2]) * 180 / Math.PI;
+      const centerPitch = Math.asin(centerDirection[2]) * 180 / Math.PI;
+      const yawError = wrapDegrees(centerYaw - viewYaw);
+      const pitchError = centerPitch - viewPitch;
+      setText(orientationYaw, `Yaw ${yawError >= 0 ? '+' : ''}${yawError.toFixed(1)}°`);
+      setText(orientationPitch, `Pitch ${pitchError >= 0 ? '+' : ''}${pitchError.toFixed(1)}°`);
+    }
     const sceneName = state.scene.kind === 'mandelbulb'
       ? 'Mandelbulb'
       : 'Mandelbrot Landscape';
@@ -1205,6 +1465,48 @@ export function createExhibitUI(options: CreateExhibitUIOptions): ExhibitUI {
     bindInteraction(input);
   });
 
+  const bindPreferenceRange = (
+    preference: PreferenceRange,
+    format: (value: number) => string,
+    callback: (value: number) => void,
+  ): void => {
+    preference.input.addEventListener('input', () => {
+      const value = preference.input.valueAsNumber;
+      if (!Number.isFinite(value)) {
+        return;
+      }
+      setText(preference.output, format(value));
+      callback(value);
+    }, listenerOptions);
+    bindInteraction(preference.input);
+  };
+  bindPreferenceRange(
+    movementRate,
+    (value) => `${value.toFixed(2)} u/s`,
+    (value) => callbacks.onControlPreferencesChange?.({ movementRate: value }),
+  );
+  bindPreferenceRange(
+    lookSensitivity,
+    (value) => `${value.toFixed(2)}°/px`,
+    (value) => callbacks.onControlPreferencesChange?.({ lookSensitivity: value }),
+  );
+  bindPreferenceRange(
+    wheelSensitivity,
+    (value) => `${value.toFixed(2)}×`,
+    (value) => callbacks.onControlPreferencesChange?.({ wheelSensitivity: value }),
+  );
+  bindPreferenceRange(
+    overallQuality,
+    (value) => `${Math.round(value * 100)}% fidelity`,
+    (value) => callbacks.onPerformancePreferencesChange?.({ quality: value }),
+  );
+  reticleEnabled.addEventListener('change', () => {
+    reticleOverlay.hidden = !reticleEnabled.checked;
+  }, listenerOptions);
+  orientationEnabled.addEventListener('change', () => {
+    orientationOverlay.hidden = !orientationEnabled.checked;
+  }, listenerOptions);
+
   colorInputs.forEach((input) => {
     input.addEventListener(
       'input',
@@ -1283,7 +1585,6 @@ export function createExhibitUI(options: CreateExhibitUIOptions): ExhibitUI {
     );
   });
 
-  form.addEventListener('submit', (event) => event.preventDefault(), listenerOptions);
   freezeCameraButton.addEventListener(
     'click',
     () => {
