@@ -74,39 +74,50 @@ The landscape provides a more literal view of complex-plane structure, while the
 | Input | Action |
 | --- | --- |
 | Click the viewport | Enter pointer lock |
-| Mouse while pointer-locked | Look from the current camera position |
-| Right- or middle-drag | Pan when pointer lock is not active |
+| Mouse while pointer-locked | Look from the current camera position; the camera does not orbit the fractal |
+| Middle-drag outside pointer lock | Pan the camera and its focal point together |
 | `W` / `S` or `↑` / `↓` | Move forward / backward |
 | `A` / `D` or `←` / `→` | Move left / right |
 | `Q` / `E` | Move down / up |
-| Hold `Shift` | Boost movement speed |
-| Mouse wheel | Apply the selected scale behavior; it does not change lens focal length or FOV |
+| Hold `Shift` | Boost keyboard or gamepad translation |
+| Mouse wheel | Physically dolly along the current view axis at fixed FOV |
+| `Shift` + wheel | Change base movement speed without moving the camera |
+| `Ctrl` + wheel | Dolly while suppressing pointer-lock look input for a steady axis |
+| Hold right mouse, then left-drag | Draw a sensor-aspect target rectangle; release left to dolly toward its visible surface |
+| Release right mouse / `Esc` | Cancel target framing |
 | `F` | Freeze or unfreeze the camera; accumulation continues while frozen |
 | `R` | Reset the camera |
+| `G` when prompted | Build and validate the next exact precision domain |
 | Shift-click a pixel | Inspect that pixel in Render Lab |
 
-With a gamepad, the left stick moves, the right stick looks, triggers apply the selected wheel-scale operation, bumpers move vertically, a stick button boosts, and `A` toggles freeze. Stick input uses a radial `0.12` deadzone, cubic response, and about `0.12` seconds of smoothing in normal exploration.
+With a gamepad, the left stick moves, the right stick looks, triggers dolly, bumpers move vertically, a stick button boosts, and `A` toggles freeze. Stick input uses a radial `0.12` deadzone, cubic response, and about `0.12` seconds of smoothing in normal exploration.
 
 ### What the wheel does
 
-The wheel is deliberately separate from the physical camera lens. Field of view remains an independent optics control.
-
-- **Shrink explorer** is the default. An inward gesture reduces `explorerScale` while leaving the physical camera pose and fractal chart fixed. Translation speed and collision radius shrink with it, so the explorer behaves like a smaller camera moving through the same space. There should be no instantaneous lens-zoom jump.
-- **Magnify about focus** uses the latest surface hit at the center of the image as a pinned focus. An inward gesture reduces the fractal chart scale about that point, making nearby structure larger while preserving the camera's physical position and FOV. In the landscape scene, the corresponding complex-plane focus is updated too.
-
-The default mapping is one base-two octave per 480 wheel pixels; negative/inward input reduces the selected scale. Scale is stored canonically as an integer base-two octave plus a normalized fractional octave, so the host can retain scale state far beyond ordinary floating-point underflow. V2 camera paths also store positions as exact dyadic values. This representation does **not** make the live GPU recurrence arbitrarily precise; see [Numerical limits](#numerical-limits).
-
-Switching wheel behavior only changes how future gestures are interpreted and does not itself move the view.
+The wheel is a translation, not a lens zoom and not a second scale-control mode. It moves the pinhole camera forward or backward while field of view stays unchanged. Inward steps use the latest visible center hit as a convergence bound, so repeated wheel input approaches a surface instead of taking one large step through it. Dolly sensitivity, mouse sensitivity, base speed, and every keyboard binding can be changed in the **Controls** tab.
 
 ### Scale-aware navigation and collision
 
-Movement is view-relative and proportional to the smaller of `explorerScale` and the active focus scale, with a small numerical floor. Thus either shrinking the explorer or enlarging the geometry makes translation finer. Near the latest visible center surface, a smooth proximity curve slows the camera. A shrinking spherical camera body removes the into-surface component of a requested move and preserves tangential motion, producing a sliding response rather than an abrupt stop.
+Movement is view-relative. A configurable base speed is multiplied by a proximity factor derived from the latest visible surface plane. The factor tends toward zero at the surface and is approximately relative-scale preserving, so entering a crevice makes movement finer without introducing a separate finite-sized camera. A swept plane backstop removes only the component that would cross the most recent surface; tangential and outward motion remain available.
 
 Collision is intentionally a navigation aid, not a proof that wall crossing is impossible. The integrated live constraint uses the most recent visible surface point and normal as a local plane. A stale hit, thin feature, strongly curved surface, unseen wall, or inaccurate distance estimate can defeat that approximation.
 
+### Right-side tool panel
+
+The minimizable panel is split into independent **Scene**, **Appearance**, **Controls**, **Performance**, **Render Lab**, and **Animation** tabs. Long numerical groups remain collapsible inside their tab. In **Performance**, every slider reads left-to-right as performance-to-fidelity; the overall slider moves geometry and transport settings together, while grouped controls still allow separate tuning. Opening or operating the panel keeps the renderer on its inexpensive navigation path so controls remain responsive. Visual changes invalidate only the geometry, radiance, or presentation data they affect.
+
+The Controls tab can enable a single centre-point reticle and a compact yaw/pitch compass. Its angles are errors relative to the direction from the camera to the Mandelbulb origin, so `0°, 0°` means the view is aimed at the centre.
+
 ## Motion rendering and stationary rendering
 
-Interaction immediately selects **flight mode**. After 150 ms without interaction, the renderer changes to **converging mode**.
+The transition is a four-stage state machine rather than an immediate preview/final switch:
+
+1. **Navigating** uses the fast deterministic view during active input.
+2. **Idle confirming** keeps that inexpensive view for 500 ms, avoiding a costly mode change during a brief mouse pause.
+3. **Geometry refining** builds full settled primary geometry with one-bounce lighting.
+4. **Transport refining** begins progressive multi-bounce sampling only after the current geometry epoch is complete.
+
+Any new interaction selects navigating for the next pass, invalidates obsolete work, and leaves no queued stationary backlog. This prevents a completed low-frame-rate transport pass from spawning more expensive work after movement resumes.
 
 ### Flight mode
 
@@ -114,7 +125,7 @@ Flight mode is a deterministic primary ray-marched view with analytic Lambert di
 
 ### Converging mode
 
-The first stationary pass computes a full-resolution primary geometry buffer, giving a defined image immediately. Later passes retrace jittered primary camera rays and trace secondary implicit-surface rays for shadows and bounces. Samples are interleaved in a 2 × 2 phase pattern; one displayed sample is complete after all four phases.
+The first settled stage computes a full-resolution primary geometry buffer, giving a defined image before stochastic transport begins. Later passes retrace jittered primary camera rays and trace secondary implicit-surface rays for shadows and bounces. Samples are interleaved in a 2 × 2 phase pattern; one displayed sample is complete after all four phases.
 
 The stationary integrator includes:
 
@@ -129,7 +140,7 @@ There is no configured stationary sample cap. Accumulation continues while camer
 
 As the camera approaches a surface, stationary rendering increases the fractal orbit budget toward 256 iterations and the primary march budget toward 512 steps. The displayed image is capped at a settled pixel budget of 2560 × 1440. A nonzero aperture enables stochastic thin-lens depth of field; aperture zero gives a sharp pinhole camera.
 
-The default clean view applies a 5 × 5 depth- and normal-aware filter after progressive phases. Its contribution falls as the sample count grows. **Raw accumulation** in Render Lab is never filtered. Presentation uses an ACES-style tone map followed by sRGB transfer; changing exposure is presentation-only and does not restart accumulation.
+The default is a sharp pinhole view with the denoiser disabled. The optional clean-view filter is depth- and normal-aware and its contribution falls as sample count grows. **Raw accumulation** in Render Lab is never filtered. Presentation uses an ACES-style tone map followed by sRGB transfer; changing exposure is presentation-only and does not restart accumulation.
 
 `Save PNG` exports the current tone-mapped internal render resolution. If necessary, export waits for full geometry and at least one complete four-phase sample rather than saving a partially filled interleave.
 
@@ -158,13 +169,38 @@ The edge-aware denoiser toggle affects only the clean beauty view. Composition o
 
 Shift-clicking a pixel reports its hit distance, distance estimate, orbit iteration and classification, march work and refinement, normal, raw radiance, sample count, variance, and transport components. The shown bounce sequence is a diagnostic schematic assembled from the current pixel data; it is not a stored history of the exact random vertices from every accumulated path.
 
-## Cinematic recording and offline rendering
+## Precision frontier and checkpoints
 
-Pressing **Record** activates a recording-only cinematic control profile. Translation, rotation, and wheel input pass through a deterministic exponential servo: motion reaches about 90% of a new command in 0.4 seconds and releases or reverses over about 0.8 seconds. Mouse deltas are consumed as a backlog, so fast hand movement intentionally produces smooth drone-like lag. The **Drone master speed** control scales translation, rotation, and wheel magnification together from `0.25×` to `2×`.
+The application compares estimated arithmetic error against three independent quantities: the visible pixel footprint, the accepted surface epsilon, and an explicit arithmetic-error budget. Hysteresis prevents the warning from flickering around a threshold. When one of those budgets is exhausted, a **Precision frontier · G resolve deeper** prompt appears. Inward travel is held at that point, but lateral and outward movement still work.
+
+Pressing `G` freezes the current exact chart focus and constructs the next domain. Every domain covers **12 binary depth stops** and is built with a **64-bit guard**. The candidate is not used merely because construction returned: its packed orbit error, lineage, iteration coverage, scale interval, and exact centre must validate first. `Esc` cancels construction. Leaving the committed spatial, depth, scale, or lineage domain releases the lock and causes a new prompt when appropriate.
+
+The lock authorizes settled work only. Motion continues with a bounded direct renderer so navigation remains interactive; a committed landscape frame uses the host-built fixed-point reference and exponent-scaled GPU perturbation, then refines ray-marched geometry at the requested screen footprint. The three-dimensional Mandelbulb instead uses its available compensated absolute-coordinate distance estimator. A lock is therefore not a claim that either fractal or its distance estimate has become mathematically exact.
+
+## Cinematic recording, automatic tours, and offline rendering
+
+Pressing **Record** activates a recording-only cinematic control profile. Translation, rotation, and wheel input pass through a deterministic exponential servo: motion reaches about 90% of a new command in 0.4 seconds and releases or reverses over about 0.8 seconds. Mouse deltas are consumed as a backlog, so fast hand movement intentionally produces smooth drone-like lag. The **Drone master speed** control scales translation, rotation, and physical dolly together from `0.25×` to `2×`.
 
 The recorder samples the collision-corrected applied pose at 30 fps into a V2 path. Each path includes exact dyadic position, orientation, explorer scale, wheel behaviour, and a scene snapshot. Stopping rejects new input and records the smooth coast until three settled frames or a two-second settling limit. Recording begins this settling phase automatically at 58 seconds, enforcing a 60-second total cap.
 
 This is deterministic, fixed-step-friendly control logic, but capture is scheduled by the browser at 30 fps. It should not be interpreted as replaying raw input events on a separate fixed simulation clock. Recorded paths are currently kept only in the running page; there is no path-file export or persistence across reloads.
+
+### Automatic depth tours
+
+The Animation tab can produce a deterministic depth tour from the current applied pose to the exact target scale `2^-N`. The user chooses `N`, a seed, output resolution, a duration computed from depth or a bounded override, stationary quality, and optionally a fixed-aspect viewport region whose visible features should be favoured. The planner samples camera-visible distance-field results, scores detail, clearance, continuity, and occlusion risk, validates short sweeps, and stores an exact V3 path containing dyadic positions, quaternion orientation, cinematic bank, and explicit checkpoint lineage.
+
+The supported target is deliberately scene-dependent:
+
+- **3D Mandelbulb:** `N ≤ 40`. Its shader evaluates an absolute three-dimensional distance estimate and cannot soundly rebase an arbitrary exact checkpoint origin below the legacy camera floor. The UI and production entry point both enforce this cap rather than rendering a different bulb by accident.
+- **Mandelbrot landscape:** `N ≤ 4000`. This host guard leaves guard space beneath the fixed-point provider's 4096-bit ceiling. The exact view exponent remains split instead of underflowing to a JavaScript or GPU `f32` zero.
+
+The path inserts a stationary projection checkpoint after at most every 12 binary depth stops. For each output frame the production loop visibly moves with the real-time direct proxy, freezes at the target pose, builds or activates the 64-guard-bit checkpoint when required, refines stationary geometry, accumulates transport, encodes the frame, and persists progress before proceeding. Deep landscape motion is intentionally only the direct local proxy; the settled frame is the reference-perturbed and refined result. This makes very deep production possible without pretending that arbitrary-precision full-frame rendering is real-time.
+
+Automatic production uses an adaptive statistical stop rather than the Draft/Final/Ultra sample counts as a fixed target. Statistical acceptance requires at least **64 samples per pixel** and an absolute luminance standard error of at most **0.01**. Hard safety ceilings stop work at **4096 spp** or **120 seconds** for the whole frame; the time ceiling can necessarily interrupt a later tile below the statistical minimum. Frames that hit a safety ceiling before the error target are retained, but their achieved sample count, variance, standard-error note, and under-converged reason are recorded in the asset manifest and shown in the library.
+
+Frames are streamed sequentially into WebM rather than retained as a full uncompressed movie in memory. Manifests and progress checkpoints are stored in IndexedDB; video bytes use the browser's Origin Private File System when available and fall back to an IndexedDB Blob. On reload, a job left in `rendering` is converted into an explicit interrupted state. The local **Animation library** can play and export complete videos, restart a draft or interrupted job from its saved deterministic camera path, inspect under-converged-frame details, and delete assets. Restart begins a fresh adaptive encode from the saved request and exact path; camera poses repeat, but wall-clock safety stopping can produce a different achieved sample count. A partially muxed WebM is discarded because it is not a safely resumable final asset. Storage is local to the current browser profile and origin and remains subject to privacy mode, quota, and site-data deletion.
+
+### Recorded and procedural offline shots
 
 The Animation Studio can also generate procedural zoom, orbit, and view-relative pan shots of up to 12 seconds. Zoom and pan use quintic minimum-jerk timing; orbit uses constant angular velocity. Offline output is rendered at 30 fps in deterministic 512 × 512 tiles, with 1080p, 1440p, and 4K choices:
 
@@ -190,9 +226,10 @@ The application supports deeper and more stable exploration than a single fixed-
 
 - The Mandelbulb formula is an exterior distance **estimate**, not an exact signed-distance function or a proven lower bound. Safety factors reduce overshoot; they cannot guarantee exact sphere tracing.
 - Live deep Mandelbulb arithmetic uses compensated high/low `f32` operations—roughly double-single precision—after a startup GPU self-test. It is not an arbitrary-length multi-limb implementation. Telemetry reports `f32`, `deep`, `limit`, or `deep unavailable` rather than silently promising detail.
-- The host can preserve exact dyadic positions and extremely large binary-scale octaves even after a live shader has exhausted useful precision. Continuing to turn the wheel beyond that point can change state without revealing genuinely new geometry.
-- A settled Mandelbrot landscape below the direct-precision threshold builds a cached fixed-point `BigInt` reference orbit at the exact dyadic focus. Precision grows with requested depth plus guard bits, up to a configured 4096-bit bound. The GPU then evaluates every visible ray with exponent-scaled perturbations, so viewport deltas such as `2^-800` do not have to exist as ordinary `f32` values. This is a one-dimensional host reference calculation, not CPU full-frame rendering.
-- The moving Mandelbrot preview deliberately remains a bounded direct-`f32` proxy and can plateau beyond roughly 120 exponent octaves; the settled reference path replaces it. GPU perturbation deltas, the 256-iteration live orbit limit, reference exhaustion, and the 4096-bit host bound are still finite. Render Lab marks an exhausted reference rather than presenting it as certified geometry.
+- Exact V3 paths can preserve dyadic positions and split binary scales after an ordinary `number` would lose the displacement. That storage representation does not make the distance estimator arbitrary precision. In particular, automatic 3D Mandelbulb production is capped at `N = 40` (`2^-40`) because the current shader has no exact checkpoint-origin term for its absolute three-dimensional recurrence.
+- A settled Mandelbrot landscape below the direct-precision threshold builds a cached fixed-point `BigInt` reference orbit at the exact dyadic complex focus. Each accepted domain spans 12 binary stops and adds 64 guard bits. Precision grows with requested depth plus that guard, up to the provider's configured 4096-bit bound; the automatic-tour UI applies the stricter `N = 4000` host guard. The GPU evaluates visible rays with exponent-scaled perturbations, so a viewport delta such as `2^-800` never has to exist as an ordinary `f32`. This is a one-dimensional host reference calculation, not CPU full-frame rendering.
+- Moving deep landscape frames deliberately use a bounded direct local proxy. Only settled frames are authorized to use the committed perturbation reference and higher geometry/refinement budgets. The live proxy can plateau beyond its direct exponent range, while the next stationary frame resolves the requested chart. GPU perturbation deltas, the 256-iteration reference coverage, reference exhaustion, spatial chart radius, and the host bit bound are still finite. Render Lab reports domain exit or exhaustion rather than presenting it as certified geometry.
+- At the interactive precision frontier, inward travel is paused until `G` successfully builds and validates a reference. Lateral and outward motion are left available. A committed reference is released on depth, spatial, focus, scale, scene, or lineage exit, so it cannot silently authorize a different chart.
 - Orbit iterations, march steps, path interactions, image resolution, and numeric epsilons remain finite. At extreme scale, epsilon floors and coordinate conversion dominate.
 - Path tracing here means tracing random camera paths through surfaces found by ray marching. It is not forward photon mapping, and darkness does not allow geometry to be skipped safely because rays still need geometry to determine visibility.
 - Collision is based on a local, latest-hit proxy and therefore cannot guarantee that the camera never crosses every fractal wall.
@@ -233,7 +270,7 @@ npm run test:e2e:install   # once, if Playwright Chromium is not installed
 npm run test:e2e
 ```
 
-The Playwright suite exercises WebGPU startup, stationary accumulation, precision telemetry, camera freeze, cinematic recording, presets and controls, exposure without accumulation reset, and PNG export. WebGPU-dependent cases skip when the test browser cannot expose a usable adapter.
+The Playwright suite exercises WebGPU startup, staged accumulation, precision telemetry, camera freeze, remappable controls, fixed-aspect targeting, cancellable automatic-tour preparation, scene-specific depth caps, cinematic recording, Render Lab, and PNG export. WebGPU-dependent cases skip when the test browser cannot expose a usable adapter.
 
 Useful individual scripts:
 
@@ -249,9 +286,9 @@ Useful individual scripts:
 - `src/shaders/` — WGSL recurrence, distance estimation, ray marching, path tracing, accumulation, presentation, and capture
 - `src/renderer/` — WebGPU device, pipelines, resources, scheduling, telemetry, and readback
 - `src/state/` — scenes, presets, validation, invalidation, render modes, and resolution policy
-- `src/camera/` — Z-up camera mathematics, exact coordinate types, scale gestures, controls, and collision helpers
-- `src/animation/` — V1/V2 camera paths, cinematic smoothing, recording, resampling, and procedural shots
-- `src/offline/` — quality presets, tiled rendering, cancellation, and WebM encoding
-- `src/ui/` — framework-free controls, Render Lab, overlays, and telemetry
+- `src/camera/` — Z-up camera mathematics, exact coordinate types, direct controls, cinematic smoothing primitives, and collision helpers
+- `src/animation/` — exact V3 checkpoint paths, automatic planning/production, cinematic smoothing, local asset persistence, and legacy path migration
+- `src/offline/` — quality and resolution presets, tiled rendering, cancellation, and WebM encoding
+- `src/ui/` — framework-free tool tabs, automatic-tour controls, local animation library, Render Lab, overlays, and telemetry
 - `poster/` — LaTeX poster, hero image, and compiled PDF
 - `tests/` — browser-level WebGPU integration tests
