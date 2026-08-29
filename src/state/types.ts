@@ -97,7 +97,7 @@ export interface CameraState {
   pitchDegrees: number;
   /** Base-two logarithm of the camera-to-pivot distance. */
   log2Distance: number;
-  /** Fraction of the current camera distance travelled per second. */
+  /** Absolute world units travelled per second before proximity braking. */
   movementRate: number;
 }
 

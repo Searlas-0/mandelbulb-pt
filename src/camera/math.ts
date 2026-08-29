@@ -327,6 +327,39 @@ export function dollyCamera(
   return applyLogDolly(camera, finite(wheelDelta, 0) * finite(sensitivity, 0));
 }
 
+/**
+ * Physically translates the camera and its look target along the view axis.
+ * Unlike an orbit dolly this keeps FOV, orientation, and focal distance fixed.
+ */
+export function translateCameraAlongView(
+  camera: CameraState,
+  distance: number,
+): CameraState {
+  const translation = scaleVec3(
+    getCameraBasis(camera).forward,
+    finite(distance, 0),
+  );
+  return {
+    ...cloneCamera(camera),
+    pivot: addVec3(camera.pivot, translation),
+  };
+}
+
+/** Adjusts the absolute navigation speed in base-two stops. */
+export function adjustCameraMovementRate(
+  camera: CameraState,
+  deltaStops: number,
+): CameraState {
+  return {
+    ...cloneCamera(camera),
+    movementRate: clamp(
+      camera.movementRate * 2 ** finite(deltaStops, 0),
+      MIN_MOVEMENT_RATE,
+      MAX_MOVEMENT_RATE,
+    ),
+  };
+}
+
 /** Retargets the camera to a world-space point while preserving its position. */
 export function retargetCamera(camera: CameraState, pivot: Vec3): CameraState {
   const position = getCameraPose(camera).position;
@@ -408,10 +441,9 @@ export function translateCamera(
   }
 
   const duration = clamp(finite(deltaSeconds, 0), 0, 0.1);
-  const orbit = getCameraOrbit(camera);
   const speed = Math.max(
     0,
-    camera.movementRate * orbit.distance * finite(speedMultiplier, 1),
+    camera.movementRate * finite(speedMultiplier, 1),
   );
   const translation = scaleVec3(
     requested,

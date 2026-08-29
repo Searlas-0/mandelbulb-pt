@@ -2,25 +2,16 @@ import './styles.css';
 
 import {
   addVec3,
-  applyWheelScaleGesture,
   CameraController,
   centerRayPoint,
   getCameraPose,
   exactVec3FromNumber,
   legacyCameraToV2,
   MIN_LOG2_DISTANCE,
-  proximitySpeedScale,
-  resolveSlidingCollision,
-  retargetCamera,
   scaleVec3,
   subtractVec3,
-  type CameraScaleGesture,
+  type CameraMovementConstraintContext,
 } from './camera';
-import {
-  addLocalNumberToDyadic,
-  dyadicFromJSON,
-  dyadicToJSON,
-} from './fractal';
 import {
   AppliedCameraPathRecorderV2,
   cameraPathV2ToV1,
@@ -42,7 +33,6 @@ import {
 } from './offline';
 import {
   ApplicationStateStore,
-  binaryScaleApproximate,
   binaryScaleLog2,
   computeRenderResolution,
   createStateFromPreset,
@@ -97,7 +87,6 @@ let latestSurfacePlane: {
   point: [number, number, number];
   normal: [number, number, number];
 } | null = null;
-let dollyMinimumLog2Distance = MIN_LOG2_DISTANCE;
 let cameraPathRecorder: AppliedCameraPathRecorderV2 | null = null;
 let cameraPathRecordingStartedAt = 0;
 let cameraPathRecordingTimer: number | null = null;
@@ -128,9 +117,6 @@ const ui = createExhibitUI({
     },
     onScenePatch(patch): void {
       const invalidation = store.patchScene(patch);
-      if (patch.wheelBehavior !== undefined) {
-        cameraController.setWheelScaleBehavior(patch.wheelBehavior);
-      }
       if (invalidation === 'geometry') {
         markInteraction();
       } else {
@@ -203,8 +189,6 @@ const cameraController = new CameraController(canvas, {
   resetState: initialState.camera,
   getFovDegrees: () => store.state.settings.fovDegrees,
   onInteraction: markInteraction,
-  onScaleGesture: handleScaleGesture,
-  wheelScaleBehavior: initialState.scene.wheelBehavior,
   constrainMovement: constrainCameraMovement,
   onChange(camera): void {
     store.setCamera(camera);
@@ -220,7 +204,6 @@ const unsubscribeStore = store.subscribe((change) => {
 
   if (change.source === 'preset') {
     cameraController.setState(change.state.camera, true);
-    cameraController.setWheelScaleBehavior(change.state.scene.wheelBehavior);
     latestSurfacePlane = null;
   }
 
@@ -280,63 +263,15 @@ function markInteraction(): void {
   scheduleFrame();
 }
 
-function handleScaleGesture(gesture: CameraScaleGesture): void {
-  const before = store.state;
-  let scene = before.scene;
-  if (gesture.behavior === 'magnify-focus' && gesture.focus !== null) {
-    const focus = [...gesture.focus] as [number, number, number];
-    if (scene.kind === 'mandelbrot-landscape') {
-      const focusReal = dyadicToJSON(addLocalNumberToDyadic(
-        dyadicFromJSON(scene.landscape.focusReal),
-        focus[0] - before.camera.pivot[0],
-        scene.landscape.coordinateScale,
-      ));
-      const focusImaginary = dyadicToJSON(addLocalNumberToDyadic(
-        dyadicFromJSON(scene.landscape.focusImaginary),
-        focus[1] - before.camera.pivot[1],
-        scene.landscape.coordinateScale,
-      ));
-      scene = {
-        ...scene,
-        landscape: {
-          ...scene.landscape,
-          focusReal,
-          focusImaginary,
-          focusWorld: focus,
-        },
-      };
-    }
-    const focusedCamera = retargetCamera(before.camera, focus);
-    store.setCamera(focusedCamera);
-    cameraController.setState(focusedCamera);
-  }
-
-  const scaled = applyWheelScaleGesture(
-    {
-      behavior: gesture.behavior,
-      explorerScale: scene.explorerScale,
-      focusScale: scene.focusScale,
-      focus: null,
-    },
-    gesture.deltaLog2,
-    { focus: gesture.focus },
-  );
-  store.patchScene({
-    ...scene,
-    wheelBehavior: gesture.behavior,
-    explorerScale: scaled.explorerScale,
-    focusScale: scaled.focusScale,
-  });
-}
-
-function constrainCameraMovement(previous: CameraState, requested: CameraState): CameraState {
-  const explorerScale = binaryScaleApproximate(store.state.scene.explorerScale);
-  const focusScale = binaryScaleApproximate(store.state.scene.focusScale);
-  const motionScale = Math.max(2 ** -40, Math.min(1, explorerScale, focusScale));
-  let displacement = scaleVec3(subtractVec3(requested.pivot, previous.pivot), motionScale);
+function constrainCameraMovement(
+  previous: CameraState,
+  requested: CameraState,
+  context: CameraMovementConstraintContext,
+): CameraState {
+  let displacement = subtractVec3(requested.pivot, previous.pivot);
   const plane = latestSurfacePlane;
   if (plane === null) {
-    return { ...requested, pivot: addVec3(previous.pivot, displacement) };
+    return requested;
   }
 
   const start = getCameraPose(previous).position;
@@ -344,33 +279,31 @@ function constrainCameraMovement(previous: CameraState, requested: CameraState):
   const signedDistance = relative[0] * plane.normal[0]
     + relative[1] * plane.normal[1]
     + relative[2] * plane.normal[2];
-  const radius = Math.max(1e-10, getCameraPose(previous).distance * 0.018 * motionScale);
-  if (signedDistance > radius * 16) {
-    return { ...requested, pivot: addVec3(previous.pivot, displacement) };
+  const requestedDistance = Math.hypot(...displacement);
+  const requestedSpeed = requestedDistance / Math.max(1 / 240, context.deltaSeconds);
+  const clearance = Math.max(0, signedDistance);
+  const speedScale = requestedSpeed <= 0
+    ? 1
+    : Math.min(1, (2 * clearance) / requestedSpeed);
+  displacement = scaleVec3(displacement, speedScale);
+
+  // A swept analytic plane test is the final backstop: inward motion stops at
+  // the focal point while tangent/outward motion remains available.
+  const inward = displacement[0] * plane.normal[0]
+    + displacement[1] * plane.normal[1]
+    + displacement[2] * plane.normal[2];
+  if (inward < 0) {
+    const allowedInward = -clearance * (1 - 1e-9);
+    if (inward < allowedInward) {
+      displacement = addVec3(
+        displacement,
+        scaleVec3(plane.normal, allowedInward - inward),
+      );
+    }
   }
-  displacement = scaleVec3(
-    displacement,
-    proximitySpeedScale(signedDistance, {
-      radius,
-      brakingRadii: 8,
-      minimumSpeedScale: 0.035,
-    }),
-  );
-  const collision = resolveSlidingCollision(
-    start,
-    displacement,
-    (position) => ({
-      distance:
-        (position[0] - plane.point[0]) * plane.normal[0]
-        + (position[1] - plane.point[1]) * plane.normal[1]
-        + (position[2] - plane.point[2]) * plane.normal[2],
-      normal: plane.normal,
-    }),
-    { radius, marchSafety: 0.72, maximumSlides: 3 },
-  );
   return {
     ...requested,
-    pivot: addVec3(previous.pivot, collision.appliedDisplacement),
+    pivot: addVec3(previous.pivot, displacement),
   };
 }
 
@@ -420,7 +353,6 @@ async function renderFrame(timestamp: number): Promise<void> {
   lastFrameAt = timestamp;
 
   try {
-    updateDollyBounds(activeRenderer, resolutionFor('converging').height);
     cameraController.update(deltaSeconds);
     const modeUpdate = modeController.update(timestamp);
     if (modeUpdate.resetAccumulation) {
@@ -470,21 +402,6 @@ async function renderFrame(timestamp: number): Promise<void> {
       scheduleFrame();
     }
   }
-}
-
-function updateDollyBounds(activeRenderer: WebGPURenderer, renderHeight: number): void {
-  const state = store.state;
-  const minimumDistance = minimumResolvableDistance({
-    pivot: state.camera.pivot,
-    fovDegrees: state.settings.fovDegrees,
-    renderHeight,
-    deepAvailable: activeRenderer.supportsDeepPrecision,
-  });
-  dollyMinimumLog2Distance = Math.max(
-    MIN_LOG2_DISTANCE,
-    Math.min(Math.log2(50), Math.log2(minimumDistance)),
-  );
-  cameraController.setDollyBounds({ minLog2Distance: dollyMinimumLog2Distance });
 }
 
 async function updateCenterSurfacePick(

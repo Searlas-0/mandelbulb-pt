@@ -21,6 +21,7 @@ import {
   rebaseCamera,
   retargetCamera,
   translateCamera,
+  translateCameraAlongView,
   wheelDeltaToLog2Delta,
 } from './math';
 
@@ -103,7 +104,7 @@ describe('canonical Z-up camera math', () => {
     expect(looked.pivot).not.toEqual(initial.pivot);
   });
 
-  it('pans at pixel scale and moves at a distance-relative rate', () => {
+  it('pans at pixel scale and moves at an absolute base rate', () => {
     const near = createOrbitCamera({
       yawDegrees: 0,
       pitchDegrees: 0,
@@ -122,8 +123,21 @@ describe('canonical Z-up camera math', () => {
 
     expect(panned.log2Distance).toBe(near.log2Distance);
     expect(panned.pivot).not.toEqual(near.pivot);
-    expect(movedNear.pivot[0]).toBeCloseTo(-0.1);
-    expect(movedFar.pivot[0]).toBeCloseTo(-0.4);
+    expect(movedNear.pivot[0]).toBeCloseTo(-0.05);
+    expect(movedFar.pivot[0]).toBeCloseTo(-0.05);
+  });
+
+  it('physically dollies without changing FOV-facing orbit parameters', () => {
+    const initial = createOrbitCamera({ yawDegrees: 0, pitchDegrees: 0, distance: 4 });
+    const before = getCameraPose(initial);
+    const moved = translateCameraAlongView(initial, 0.25);
+    const after = getCameraPose(moved);
+
+    expect(moved.log2Distance).toBe(initial.log2Distance);
+    expect(moved.yawDegrees).toBe(initial.yawDegrees);
+    expect(moved.pitchDegrees).toBe(initial.pitchDegrees);
+    expect(after.position[0] - before.position[0]).toBeCloseTo(-0.25);
+    expect(after.target[0] - before.target[0]).toBeCloseTo(-0.25);
   });
 
   it('uses logarithmic wheel octaves with explicit deep-dolly bounds', () => {
@@ -350,6 +364,57 @@ describe('CameraController interaction policy', () => {
     expect(controller.state).toEqual(initial);
     expect(changes).not.toHaveBeenCalled();
     expect(preventDefault).toHaveBeenCalledOnce();
+    controller.dispose();
+  });
+
+  it('uses one fixed-FOV physical wheel dolly and shift-wheel speed control', () => {
+    const fakeDocument = Object.assign(new FakeEventTarget(), {
+      pointerLockElement: null as unknown,
+      exitPointerLock: vi.fn(),
+    });
+    const fakeWindow = new FakeEventTarget();
+    const element = Object.assign(new FakeEventTarget(), {
+      clientHeight: 800,
+      requestPointerLock: vi.fn(),
+      setPointerCapture: vi.fn(),
+      hasPointerCapture: vi.fn(() => false),
+      releasePointerCapture: vi.fn(),
+    });
+    vi.stubGlobal('document', fakeDocument);
+    vi.stubGlobal('window', fakeWindow);
+
+    const initial = createOrbitCamera({
+      yawDegrees: 0,
+      pitchDegrees: 0,
+      distance: 4,
+      movementRate: 0.5,
+    });
+    const changes = vi.fn();
+    const controller = new CameraController(element as unknown as HTMLElement, {
+      initialState: initial,
+      onChange: changes,
+      enableGamepad: false,
+    });
+    element.dispatch('wheel', {
+      deltaY: -480,
+      deltaMode: 0,
+      shiftKey: false,
+      preventDefault: vi.fn(),
+    });
+
+    expect(controller.state.log2Distance).toBe(initial.log2Distance);
+    expect(controller.state.pivot[0]).toBeCloseTo(-0.11);
+    expect(changes).toHaveBeenLastCalledWith(controller.state, 'dolly');
+
+    const beforeSpeed = controller.state.movementRate;
+    element.dispatch('wheel', {
+      deltaY: -480,
+      deltaMode: 0,
+      shiftKey: true,
+      preventDefault: vi.fn(),
+    });
+    expect(controller.state.movementRate).toBeGreaterThan(beforeSpeed);
+    expect(changes).toHaveBeenLastCalledWith(controller.state, 'speed');
     controller.dispose();
   });
 

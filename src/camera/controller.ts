@@ -1,5 +1,5 @@
 import {
-  anchorCameraToCenterPick,
+  adjustCameraMovementRate,
   applyLogDolly,
   cameraStatesEqual,
   centerRayPoint,
@@ -9,6 +9,7 @@ import {
   orbitCamera,
   panCamera,
   translateCamera,
+  translateCameraAlongView,
   wheelDeltaToLog2Delta,
 } from './math';
 import type {
@@ -27,6 +28,7 @@ export type CameraChangeKind =
   | 'look'
   | 'pan'
   | 'dolly'
+  | 'speed'
   | 'move'
   | 'reset';
 
@@ -79,6 +81,8 @@ export interface CameraControllerOptions extends LogDollyBounds {
   gamepadDeadzone?: number;
   gamepadSmoothingSeconds?: number;
   wheelPixelsPerOctave?: number;
+  /** Physical distance per wheel octave, as a multiple of base movement speed. */
+  wheelDollySpeedMultiplier?: number;
   /** Compatibility option, measured in log2-distance units per wheel pixel. */
   dollySensitivity?: number;
   shiftSpeedMultiplier?: number;
@@ -109,6 +113,8 @@ const MOVEMENT_CODES = new Set([
   'ArrowRight',
   'ShiftLeft',
   'ShiftRight',
+  'ControlLeft',
+  'ControlRight',
 ]);
 
 export const DEFAULT_GAMEPAD_DEADZONE = 0.12;
@@ -274,6 +280,7 @@ export class CameraController {
   private readonly gamepadDeadzone: number;
   private readonly gamepadSmoothingSeconds: number;
   private readonly wheelPixelsPerOctave: number;
+  private readonly wheelDollySpeedMultiplier: number;
   private readonly dollySensitivity: number | null;
   private readonly shiftSpeedMultiplier: number;
   private readonly enablePointerLock: boolean;
@@ -323,6 +330,11 @@ export class CameraController {
     this.gamepadSmoothingSeconds =
       options.gamepadSmoothingSeconds ?? DEFAULT_GAMEPAD_SMOOTHING_SECONDS;
     this.wheelPixelsPerOctave = options.wheelPixelsPerOctave ?? DEFAULT_WHEEL_PIXELS_PER_OCTAVE;
+    this.wheelDollySpeedMultiplier = finiteClamped(
+      options.wheelDollySpeedMultiplier ?? 0.22,
+      0.01,
+      2,
+    );
     this.dollySensitivity = options.dollySensitivity ?? null;
     this.shiftSpeedMultiplier = options.shiftSpeedMultiplier ?? 4;
     this.enablePointerLock = options.enablePointerLock ?? true;
@@ -558,10 +570,7 @@ export class CameraController {
         this.emitScaleGesture(deltaLog2, 'gamepad');
         scaleGestureEmitted = true;
       } else {
-        if (deltaLog2 < 0 && this.pendingCenterPick !== null) {
-          next = anchorCameraToCenterPick(next, this.pendingCenterPick);
-        }
-        next = applyLogDolly(next, deltaLog2, this.dollyBounds);
+        next = this.applyPhysicalDolly(next, deltaLog2, duration);
         kind = 'dolly';
       }
       this.pendingCenterPick = null;
@@ -663,10 +672,15 @@ export class CameraController {
     const scaleDelta = this.cinematicScaleVelocity * duration * this.cinematicMasterSpeed;
     let scaleGestureEmitted = false;
     if (Math.abs(scaleDelta) > 1e-7) {
-      this.emitScaleGesture(scaleDelta, 'gamepad');
+      if (this.onScaleGesture === null) {
+        next = this.applyPhysicalDolly(next, scaleDelta, duration);
+        kind = 'dolly';
+      } else {
+        this.emitScaleGesture(scaleDelta, 'gamepad');
+        scaleGestureEmitted = true;
+      }
       this.cinematicPendingScale = consumeLag(this.cinematicPendingScale, scaleDelta);
       this.pendingCenterPick = null;
-      scaleGestureEmitted = true;
     }
 
     const hasMovement = Math.hypot(
@@ -791,6 +805,30 @@ export class CameraController {
     });
   }
 
+  private applyPhysicalDolly(
+    camera: CameraState,
+    deltaLog2: number,
+    deltaSeconds: number,
+  ): CameraState {
+    let distance = -deltaLog2 * camera.movementRate * this.wheelDollySpeedMultiplier;
+    const pick = this.pendingCenterPick;
+    if (distance > 0 && pick !== null && Number.isFinite(pick.distance)) {
+      // Repeated inward gestures converge on a picked surface and cannot step through it.
+      distance = Math.min(distance, Math.max(0, pick.distance) * 0.5);
+    }
+
+    const requested = translateCameraAlongView(camera, distance);
+    return this.constrainMovement?.(
+      camera,
+      requested,
+      {
+        movement: { right: 0, forward: Math.sign(distance), up: 0 },
+        deltaSeconds: Math.max(1 / 240, deltaSeconds),
+        speedMultiplier: 1,
+      },
+    ) ?? requested;
+  }
+
   private readonly handlePointerDown = (event: PointerEvent): void => {
     if (
       this.frozen ||
@@ -888,7 +926,13 @@ export class CameraController {
   };
 
   private readonly handleLockedMouseMove = (event: MouseEvent): void => {
-    if (this.frozen || !this.isPointerLocked) {
+    if (
+      this.frozen
+      || !this.isPointerLocked
+      || event.ctrlKey
+      || this.pressedKeys.has('ControlLeft')
+      || this.pressedKeys.has('ControlRight')
+    ) {
       return;
     }
 
@@ -943,6 +987,16 @@ export class CameraController {
           this.wheelPixelsPerOctave,
         )
       : event.deltaY * this.dollySensitivity;
+    if (event.shiftKey) {
+      const next = adjustCameraMovementRate(this.camera, -deltaLog2 * 0.25);
+      if (!cameraStatesEqual(next, this.camera)) {
+        this.camera = next;
+        this.onInteraction();
+        this.emitChange('speed');
+      }
+      event.preventDefault();
+      return;
+    }
     if (this.controlProfile === 'cinematic-recording') {
       if (!this.cinematicAcceptingInput) {
         event.preventDefault();
@@ -967,11 +1021,8 @@ export class CameraController {
       return;
     }
 
-    if (deltaLog2 < 0 && this.pendingCenterPick !== null) {
-      next = anchorCameraToCenterPick(next, this.pendingCenterPick);
-    }
+    next = this.applyPhysicalDolly(next, deltaLog2, 1 / 60);
     this.pendingCenterPick = null;
-    next = applyLogDolly(next, deltaLog2, this.dollyBounds);
 
     if (!cameraStatesEqual(next, this.camera)) {
       this.camera = next;

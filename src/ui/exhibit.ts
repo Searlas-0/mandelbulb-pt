@@ -325,7 +325,7 @@ function createAnimationStudio(): AnimationStudioElements {
   speedControl.append(
     speedHeading,
     speed,
-    element('p', 'control__help', 'Scales cinematic translation, rotation, and wheel magnification together.'),
+    element('p', 'control__help', 'Scales cinematic translation, rotation, and physical dolly speed together.'),
   );
   recording.append(recordingActions, recordingStatus, speedControl);
 
@@ -680,7 +680,7 @@ export function createExhibitUI(options: CreateExhibitUIOptions): ExhibitUI {
   const sceneHint = element(
     'p',
     'control-panel__section-summary',
-    'Choose the implicit surface and whether the wheel changes explorer scale or magnifies the fractal chart about its focus.',
+    'Choose the implicit surface. The wheel always performs a fixed-FOV physical dolly.',
   );
   const sceneGrid = element('div', 'scene-mode__grid');
   const sceneKind = element('select', 'scene-mode__select') as HTMLSelectElement;
@@ -692,15 +692,6 @@ export function createExhibitUI(options: CreateExhibitUIOptions): ExhibitUI {
   const sceneKindLabel = element('label', 'scene-mode__field');
   sceneKindLabel.htmlFor = sceneKind.id;
   sceneKindLabel.append(element('span', 'control__label', 'Implicit scene'), sceneKind);
-  const wheelBehavior = element('select', 'scene-mode__select') as HTMLSelectElement;
-  wheelBehavior.id = 'wheel-behavior';
-  wheelBehavior.append(
-    option('shrink-explorer', 'Shrink explorer'),
-    option('magnify-focus', 'Magnify about focus'),
-  );
-  const wheelLabel = element('label', 'scene-mode__field');
-  wheelLabel.htmlFor = wheelBehavior.id;
-  wheelLabel.append(element('span', 'control__label', 'Wheel behavior'), wheelBehavior);
   const lightingMode = element('select', 'scene-mode__select') as HTMLSelectElement;
   lightingMode.id = 'lighting-mode';
   lightingMode.append(
@@ -710,7 +701,7 @@ export function createExhibitUI(options: CreateExhibitUIOptions): ExhibitUI {
   const lightingLabel = element('label', 'scene-mode__field');
   lightingLabel.htmlFor = lightingMode.id;
   lightingLabel.append(element('span', 'control__label', 'Lighting rig'), lightingMode);
-  sceneGrid.append(sceneKindLabel, wheelLabel, lightingLabel);
+  sceneGrid.append(sceneKindLabel, lightingLabel);
   sceneSection.append(sceneHeading, sceneHint, sceneGrid);
 
   const form = element('form', 'settings-form') as HTMLFormElement;
@@ -899,7 +890,6 @@ export function createExhibitUI(options: CreateExhibitUIOptions): ExhibitUI {
     });
 
     sceneKind.value = state.scene.kind;
-    wheelBehavior.value = state.scene.wheelBehavior;
     lightingMode.value = state.scene.lightingMode;
     labView.value = state.scene.labView;
     denoiser.checked = state.scene.denoiserEnabled;
@@ -1233,13 +1223,6 @@ export function createExhibitUI(options: CreateExhibitUIOptions): ExhibitUI {
   sceneKind.addEventListener(
     'change',
     () => callbacks.onScenePatch?.({ kind: sceneKind.value as SceneState['kind'] }),
-    listenerOptions,
-  );
-  wheelBehavior.addEventListener(
-    'change',
-    () => callbacks.onScenePatch?.({
-      wheelBehavior: wheelBehavior.value as SceneState['wheelBehavior'],
-    }),
     listenerOptions,
   );
   lightingMode.addEventListener(
