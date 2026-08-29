@@ -4,6 +4,13 @@ export type Palette = [string, string, string];
 
 export type RendererMode = 'flight' | 'converging';
 
+/** User-visible progression from interactive motion to final path convergence. */
+export type RenderStage =
+  | 'navigating'
+  | 'idle-confirming'
+  | 'geometry-refining'
+  | 'transport-refining';
+
 export type SceneKind = 'mandelbulb' | 'mandelbrot-landscape';
 
 export type WheelScaleBehavior = 'shrink-explorer' | 'magnify-focus';
@@ -119,6 +126,11 @@ export interface ApplicationState {
 
 export interface Telemetry {
   mode: RendererMode;
+  /**
+   * Gradual render pipeline stage. Optional until every renderer entry point
+   * supplies stage-aware telemetry; `mode` remains the compatibility signal.
+   */
+  renderStage?: RenderStage;
   completedFrameMs: number;
   fps: number;
   renderWidth: number;

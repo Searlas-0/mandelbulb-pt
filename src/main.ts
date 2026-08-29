@@ -14,6 +14,15 @@ import {
   type CameraMovementConstraintContext,
 } from './camera';
 import {
+  commitReferenceDomain,
+  createReferenceAtlas,
+  FixedPointReferenceOrbitProvider,
+  validateReferenceDomainCandidate,
+  type MandelbrotReferenceOrbit,
+  type ReferenceAtlas,
+  type ReferenceValidationEvidence,
+} from './fractal';
+import {
   AppliedCameraPathRecorderV2,
   cameraPathV2ToV1,
   createOrbitShot,
@@ -39,6 +48,7 @@ import {
   createStateFromPreset,
   nearestFlightRenderScale,
   RenderModeController,
+  settingsForStage,
   stepFlightRenderScale,
   type FlightRenderScale,
   type CameraState,
@@ -48,11 +58,20 @@ import {
   type Telemetry,
 } from './state';
 import {
+  createManualPrecisionTarget,
+  createPrecisionFrontierState,
   createGeometrySignature,
+  deepResolutionCoordinateScale,
   minimumResolvableDistance,
   RendererUnavailableError,
+  transitionPrecisionFrontier,
+  ulpAtMagnitude,
   WebGPURenderer,
+  type DeepResolutionLockToken,
+  type PrecisionFrontierObservation,
+  type PrecisionFrontierState,
   type RenderFrameResult,
+  type RenderRequest,
   type RendererStatus,
 } from './renderer';
 import { createExhibitUI } from './ui';
@@ -100,6 +119,27 @@ let recordedCameraPath: CameraPathV2 | null = null;
 let recordedApplicationState: ApplicationState | null = null;
 let animationAbortController: AbortController | null = null;
 let animationProgressSnapshot: WebMEncodingProgress | null = null;
+let deepResolutionLock: DeepResolutionLockToken | null = null;
+let referenceAtlas: ReferenceAtlas = createReferenceAtlas();
+let precisionRevision = 0;
+let precisionJobAbortController: AbortController | null = null;
+let precisionFrontierState: PrecisionFrontierState = createPrecisionFrontierState({
+  footprintWorld: 1,
+  surfaceEpsilonWorld: 1,
+  estimatedArithmeticErrorWorld: 0,
+  arithmeticErrorBudgetWorld: 1,
+});
+let lastPrecisionObservation: PrecisionFrontierObservation = {
+  footprintWorld: 1,
+  surfaceEpsilonWorld: 1,
+  estimatedArithmeticErrorWorld: 0,
+  arithmeticErrorBudgetWorld: 1,
+};
+const precisionReferenceProvider = new FixedPointReferenceOrbitProvider({
+  guardBits: 64,
+  maximumPrecisionBits: 4_096,
+  maximumIterations: 256,
+});
 const idleWaiters = new Set<() => void>();
 
 const ui = createExhibitUI({
@@ -119,6 +159,13 @@ const ui = createExhibitUI({
       }
     },
     onScenePatch(patch): void {
+      if (
+        patch.kind !== undefined
+        || patch.focusScale !== undefined
+        || patch.landscape !== undefined
+      ) {
+        resetPrecisionWorkflow();
+      }
       const invalidation = store.patchScene(patch);
       if (invalidation === 'geometry') {
         markInteraction();
@@ -225,6 +272,9 @@ const cameraController = new CameraController(canvas, {
   resetState: initialState.camera,
   getFovDegrees: () => store.state.settings.fovDegrees,
   onInteraction: markInteraction,
+  onResolvePrecision(): void {
+    void resolvePrecisionFrontier();
+  },
   constrainMovement: constrainCameraMovement,
   onChange(camera): void {
     store.setCamera(camera);
@@ -273,6 +323,14 @@ document.addEventListener(
   { signal: lifecycle.signal },
 );
 window.addEventListener('resize', markInteraction, { signal: lifecycle.signal });
+window.addEventListener('keydown', (event) => {
+  if (event.key !== 'Escape' || precisionJobAbortController === null) {
+    return;
+  }
+  precisionJobAbortController.abort(
+    new DOMException('Exact reference construction was cancelled.', 'AbortError'),
+  );
+}, { signal: lifecycle.signal });
 window.addEventListener('pagehide', disposeApplication, {
   once: true,
   signal: lifecycle.signal,
@@ -287,8 +345,20 @@ ui.setOverlay({
 void initializeRenderer();
 
 function selectPreset(presetId: PresetId): void {
+  resetPrecisionWorkflow();
   markInteraction();
   store.selectPreset(presetId);
+}
+
+function resetPrecisionWorkflow(): void {
+  precisionJobAbortController?.abort(
+    new DOMException('The scene chart changed.', 'AbortError'),
+  );
+  deepResolutionLock = null;
+  referenceAtlas = createReferenceAtlas();
+  precisionFrontierState = createPrecisionFrontierState(lastPrecisionObservation);
+  ui.setPrecisionFrontier({ phase: 'hidden' });
+  renderer?.invalidate();
 }
 
 function markInteraction(): void {
@@ -305,9 +375,22 @@ function constrainCameraMovement(
   context: CameraMovementConstraintContext,
 ): CameraState {
   let displacement = subtractVec3(requested.pivot, previous.pivot);
+  if (precisionInwardMovementBlocked()) {
+    const forward = getCameraPose(previous).forward;
+    const inward = displacement[0] * forward[0]
+      + displacement[1] * forward[1]
+      + displacement[2] * forward[2];
+    if (inward > 0) {
+      displacement = subtractVec3(displacement, scaleVec3(forward, inward));
+    }
+  }
+
   const plane = latestSurfacePlane;
   if (plane === null) {
-    return requested;
+    return {
+      ...requested,
+      pivot: addVec3(previous.pivot, displacement),
+    };
   }
 
   const start = getCameraPose(previous).position;
@@ -403,9 +486,11 @@ async function renderFrame(timestamp: number): Promise<void> {
     activeRenderer.resize(resolution.width, resolution.height);
     const request = {
       camera: state.camera,
-      settings: state.settings,
+      settings: settingsForStage(state.settings, modeUpdate.stage),
       scene: state.scene,
       mode: modeUpdate.mode,
+      surfaceDistanceHint: currentSurfaceDistanceHint(state.camera),
+      deepResolutionLock,
     } as const;
     const result = await activeRenderer.renderFrame(request);
 
@@ -419,8 +504,21 @@ async function renderFrame(timestamp: number): Promise<void> {
     canvas.dataset.geometry = result.geometryStatus;
     canvas.dataset.precision = result.precisionTier;
     updateTelemetry(result, resolution);
+    updatePrecisionFrontier(result, request);
     updateFlightQuality(result, timestamp);
     await updateCenterSurfacePick(activeRenderer, request, result);
+
+    if (
+      modeController.stage === 'geometry-refining'
+      && modeUpdate.refinementEpoch === modeController.refinementEpoch
+      && result.geometryStatus === 'full'
+    ) {
+      const refinement = modeController.markGeometryRefined(modeUpdate.refinementEpoch);
+      if (refinement.resetAccumulation) {
+        activeRenderer.invalidateRadiance();
+      }
+      renderRequested = true;
+    }
 
     const shouldContinue =
       renderRequested ||
@@ -471,6 +569,8 @@ async function updateCenterSurfacePick(
     settings: current.settings,
     scene: current.scene,
     mode: 'converging',
+    surfaceDistanceHint: currentSurfaceDistanceHint(current.camera),
+    deepResolutionLock,
   });
   if (currentSignature === signature) {
     if (pick === null) {
@@ -496,6 +596,343 @@ async function updateCenterSurfacePick(
   }
 }
 
+function currentSurfaceDistanceHint(camera: CameraState): number | undefined {
+  const plane = latestSurfacePlane;
+  if (plane === null) {
+    return undefined;
+  }
+  const position = getCameraPose(camera).position;
+  const signedDistance =
+    (position[0] - plane.point[0]) * plane.normal[0]
+    + (position[1] - plane.point[1]) * plane.normal[1]
+    + (position[2] - plane.point[2]) * plane.normal[2];
+  return Number.isFinite(signedDistance) && signedDistance > 0
+    ? signedDistance
+    : undefined;
+}
+
+function precisionInwardMovementBlocked(): boolean {
+  return precisionFrontierState.phase === 'prompt'
+    || precisionFrontierState.phase === 'building'
+    || precisionFrontierState.phase === 'validating'
+    || precisionFrontierState.phase === 'cancelled'
+    || precisionFrontierState.phase === 'failed';
+}
+
+function precisionObservationFor(result: RenderFrameResult): PrecisionFrontierObservation {
+  const pivotMagnitude = Math.max(
+    1,
+    ...store.state.camera.pivot.map((component) => Math.abs(component)),
+  );
+  const estimatedArithmeticErrorWorld = ulpAtMagnitude(pivotMagnitude, 23);
+  const footprintWorld = Math.max(Number.MIN_VALUE, result.pixelWorldSize);
+  return {
+    footprintWorld,
+    surfaceEpsilonWorld: Math.max(Number.MIN_VALUE, result.effectiveEpsilon),
+    estimatedArithmeticErrorWorld,
+    // This is the same conservative 64-ULP entry margin used by the live
+    // f32 precision policy, expressed as an independent explicit budget.
+    arithmeticErrorBudgetWorld: Math.max(Number.MIN_VALUE, footprintWorld / 64),
+  };
+}
+
+function updatePrecisionFrontier(
+  result: RenderFrameResult,
+  request: RenderRequest,
+): void {
+  lastPrecisionObservation = precisionObservationFor(result);
+
+  if (
+    deepResolutionLock !== null
+    && result.mode === 'converging'
+    && (result.deepResolutionStatus === 'domain-exit'
+      || result.deepResolutionStatus === 'unavailable')
+  ) {
+    deepResolutionLock = null;
+    const leavesCommittedLineage = result.deepResolutionReason === 'shallow-scale-exit'
+      || result.deepResolutionReason === 'scene-mismatch'
+      || result.deepResolutionReason === 'reference-center-changed'
+      || result.deepResolutionReason === 'invalid-token';
+    if (leavesCommittedLineage) {
+      precisionFrontierState = transitionPrecisionFrontier(
+        precisionFrontierState,
+        { type: 'release-reference' },
+      );
+      if (request.scene.kind === 'mandelbrot-landscape') {
+        referenceAtlas = createReferenceAtlas();
+      }
+    }
+    activePrecisionRenderer()?.invalidate();
+  }
+
+  if (deepResolutionLock === null) {
+    precisionFrontierState = transitionPrecisionFrontier(precisionFrontierState, {
+      type: 'observe',
+      observation: lastPrecisionObservation,
+    });
+  }
+  renderPrecisionFrontierState(result.deepResolutionReason);
+}
+
+function activePrecisionRenderer(): WebGPURenderer | null {
+  return renderer && !gpuPaused ? renderer : null;
+}
+
+function renderPrecisionFrontierState(reason?: string): void {
+  switch (precisionFrontierState.phase) {
+    case 'base':
+      ui.setPrecisionFrontier({ phase: 'hidden' });
+      return;
+    case 'prompt':
+      ui.setPrecisionFrontier({
+        phase: 'prompt',
+        message: 'Precision frontier · G resolve deeper',
+        detail: 'Inward travel is held; lateral and outward movement remain available.',
+      });
+      return;
+    case 'building':
+      ui.setPrecisionFrontier({
+        phase: 'building',
+        message: 'Building exact reference…',
+        detail: '12 binary stops · 64 guard bits · Esc cancels',
+      });
+      return;
+    case 'validating':
+      ui.setPrecisionFrontier({
+        phase: 'validating',
+        message: 'Validating reference domain…',
+        detail: 'Checking packed orbit error, lineage, and iteration coverage.',
+      });
+      return;
+    case 'committed':
+      ui.setPrecisionFrontier({
+        phase: 'locked',
+        message: 'Exact reference locked',
+        detail: reason === 'motion-direct'
+          ? 'Navigation uses the direct local preview; settled frames use the exact lock.'
+          : 'Stationary deep rendering is authorized for the next 12 binary stops.',
+      });
+      return;
+    case 'cancelled':
+      ui.setPrecisionFrontier({
+        phase: 'failed',
+        message: 'Reference build cancelled · G retry',
+        detail: precisionFrontierState.reason,
+      });
+      return;
+    case 'failed':
+      ui.setPrecisionFrontier({
+        phase: 'failed',
+        message: 'Reference validation failed · G retry',
+        detail: precisionFrontierState.message,
+      });
+  }
+}
+
+function referenceValidationEvidence(orbit: MandelbrotReferenceOrbit): ReferenceValidationEvidence {
+  const packed = orbit.splitFloat32;
+  if (packed === undefined) {
+    throw new Error('The exact reference builder returned no split-f32 orbit.');
+  }
+
+  let maximumRelativeError = 0;
+  const inspect = (
+    values: readonly (readonly [number, number])[],
+    split: Float32Array,
+  ): void => {
+    values.forEach((value, index) => {
+      const offset = index * packed.componentsPerSample;
+      const reconstructedReal = (split[offset] ?? 0) + (split[offset + 1] ?? 0);
+      const reconstructedImaginary = (split[offset + 2] ?? 0) + (split[offset + 3] ?? 0);
+      const absoluteError = Math.hypot(
+        reconstructedReal - value[0],
+        reconstructedImaginary - value[1],
+      );
+      const relativeError = absoluteError / Math.max(1, Math.hypot(value[0], value[1]));
+      maximumRelativeError = Math.max(maximumRelativeError, relativeError);
+    });
+  };
+  inspect(orbit.values, packed.valuesHiLo);
+  inspect(orbit.derivatives, packed.derivativesHiLo);
+  return {
+    checkedSamples: Math.max(1, orbit.completeIterations + 1),
+    glitchCount: 0,
+    domainExitCount: 0,
+    maximumRelativeError,
+    relativeErrorTolerance: 2e-6,
+  };
+}
+
+async function resolvePrecisionFrontier(): Promise<void> {
+  const activeRenderer = activePrecisionRenderer();
+  if (activeRenderer === null) {
+    return;
+  }
+  if (precisionFrontierState.phase === 'building'
+    || precisionFrontierState.phase === 'validating') {
+    return;
+  }
+  if (precisionFrontierState.phase === 'committed' && deepResolutionLock !== null) {
+    ui.announce('An exact reference is already locked for this domain.');
+    return;
+  }
+  if (precisionFrontierState.phase === 'cancelled'
+    || precisionFrontierState.phase === 'failed') {
+    precisionFrontierState = transitionPrecisionFrontier(
+      precisionFrontierState,
+      { type: 'acknowledge' },
+    );
+    precisionFrontierState = transitionPrecisionFrontier(precisionFrontierState, {
+      type: 'observe',
+      observation: lastPrecisionObservation,
+    });
+  }
+  if (precisionFrontierState.phase !== 'prompt') {
+    return;
+  }
+
+  const snapshot = store.state;
+  const request: RenderRequest = {
+    camera: snapshot.camera,
+    settings: snapshot.settings,
+    scene: snapshot.scene,
+    mode: 'converging',
+    surfaceDistanceHint: currentSurfaceDistanceHint(snapshot.camera),
+  };
+  const domainId = `${snapshot.scene.kind}-reference-${precisionFrontierState.sequence + 1}`;
+  const center = snapshot.scene.kind === 'mandelbrot-landscape'
+    ? {
+        real: snapshot.scene.landscape.focusReal,
+        imaginary: snapshot.scene.landscape.focusImaginary,
+      }
+    : {
+        real: { coefficient: '0', exponent2: 0 },
+        imaginary: { coefficient: '0', exponent2: 0 },
+      };
+  const target = createManualPrecisionTarget({
+    id: domainId,
+    parentDomainId: precisionFrontierState.activeDomainId,
+    center,
+    entryScale: deepResolutionCoordinateScale(request),
+    targetStops: 12,
+    guardBits: 64,
+  });
+  const jobId = `precision-job-${precisionFrontierState.sequence + 1}`;
+  precisionFrontierState = transitionPrecisionFrontier(precisionFrontierState, {
+    type: 'accept-prompt',
+    jobId,
+    target,
+  });
+  const controller = new AbortController();
+  precisionJobAbortController = controller;
+  renderPrecisionFrontierState();
+  modeController.forceConverging();
+  scheduleFrame();
+
+  try {
+    // Let the prompt paint before host-side exact arithmetic begins.
+    await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
+    if (controller.signal.aborted) {
+      throw controller.signal.reason;
+    }
+
+    let nextLock: DeepResolutionLockToken;
+    let atlasRevision: number;
+    if (snapshot.scene.kind === 'mandelbrot-landscape') {
+      const orbit = await precisionReferenceProvider.buildReferenceOrbit({
+        center: target.center,
+        maxIterations: 256,
+        scale: target.targetScale,
+        signal: controller.signal,
+      });
+      const cacheKey = orbit.metadata?.cacheKey;
+      if (cacheKey === undefined) {
+        throw new Error('The exact reference has no stable cache key.');
+      }
+      precisionFrontierState = transitionPrecisionFrontier(precisionFrontierState, {
+        type: 'build-succeeded',
+        jobId,
+        candidateCacheKey: cacheKey,
+      });
+      renderPrecisionFrontierState();
+      const validation = validateReferenceDomainCandidate(referenceAtlas, {
+        target,
+        orbit,
+        requiredIterations: 256,
+        validation: referenceValidationEvidence(orbit),
+      });
+      if (!validation.ok) {
+        throw new Error(validation.failures.map((failure) => failure.message).join(' '));
+      }
+      referenceAtlas = commitReferenceDomain(referenceAtlas, validation);
+      atlasRevision = referenceAtlas.revision;
+      nextLock = activeRenderer.createDeepResolutionLock(request, {
+        atlas: referenceAtlas,
+        domainId,
+      });
+    } else {
+      precisionRevision += 1;
+      atlasRevision = precisionRevision;
+      precisionFrontierState = transitionPrecisionFrontier(precisionFrontierState, {
+        type: 'build-succeeded',
+        jobId,
+        candidateCacheKey: `double-single:${precisionRevision}:${domainId}`,
+      });
+      renderPrecisionFrontierState();
+      nextLock = activeRenderer.createDeepResolutionLock(request, {
+        revision: precisionRevision,
+        domainId,
+        targetStops: target.targetStops,
+      });
+    }
+
+    const decision = activeRenderer.inspectDeepResolution({
+      ...request,
+      deepResolutionLock: nextLock,
+    });
+    if (!decision.enabled) {
+      throw new Error(`Deep arithmetic could not be authorized: ${decision.reason}.`);
+    }
+    if (controller.signal.aborted) {
+      throw controller.signal.reason;
+    }
+    deepResolutionLock = nextLock;
+    precisionFrontierState = transitionPrecisionFrontier(precisionFrontierState, {
+      type: 'validation-succeeded',
+      jobId,
+      domainId,
+      atlasRevision,
+    });
+    renderPrecisionFrontierState('authorized');
+    ui.announce('Exact reference locked for the next 12 binary stops.');
+    activeRenderer.invalidate();
+    modeController.beginGeometryRefinement();
+  } catch (error) {
+    deepResolutionLock = null;
+    const cancelled = controller.signal.aborted
+      || (error instanceof Error && error.name === 'AbortError');
+    if (precisionFrontierState.phase === 'building'
+      || precisionFrontierState.phase === 'validating') {
+      precisionFrontierState = cancelled
+        ? transitionPrecisionFrontier(precisionFrontierState, {
+            type: 'cancel',
+            reason: 'Exact reference construction was cancelled.',
+          })
+        : transitionPrecisionFrontier(precisionFrontierState, {
+            type: 'fail',
+            jobId,
+            message: error instanceof Error ? error.message : String(error),
+          });
+    }
+    renderPrecisionFrontierState();
+  } finally {
+    if (precisionJobAbortController === controller) {
+      precisionJobAbortController = null;
+    }
+    scheduleFrame();
+  }
+}
+
 function resolutionFor(mode = modeController.mode): RenderResolution {
   return computeRenderResolution({
     cssWidth: canvas.clientWidth || window.innerWidth || 1,
@@ -516,6 +953,7 @@ function updateTelemetry(result: RenderFrameResult, resolution: RenderResolution
 
   const telemetry: Telemetry = {
     mode: result.mode,
+    renderStage: modeController.stage,
     completedFrameMs: smoothedFrameMs,
     fps: smoothedFrameMs > 0 ? 1_000 / smoothedFrameMs : 0,
     renderWidth: result.width,
@@ -610,7 +1048,7 @@ async function initializeRenderer(): Promise<void> {
 
     renderer = nextRenderer;
     gpuPaused = false;
-    modeController.forceConverging();
+    modeController.beginGeometryRefinement();
     nextRenderer.invalidate();
     canvas.dataset.renderer = 'ready';
     ui.setOverlay({ kind: 'hidden' });
@@ -715,6 +1153,8 @@ async function saveCurrentImage(): Promise<void> {
           settings: snapshot.settings,
           scene: snapshot.scene,
           mode: 'converging',
+          surfaceDistanceHint: currentSurfaceDistanceHint(snapshot.camera),
+          deepResolutionLock,
         });
         updateTelemetry(result, resolution);
         remainingPasses -= 1;
@@ -888,7 +1328,7 @@ function createRequestedCameraPath(request: AnimationStudioRenderRequest): Camer
       pivot: state.camera.pivot,
       fovDegrees: state.settings.fovDegrees,
       renderHeight: resolution.height,
-      deepAvailable: renderer?.supportsDeepPrecision ?? false,
+      deepAvailable: deepResolutionLock !== null,
     }))),
   );
   switch (request.shot) {
@@ -977,6 +1417,7 @@ async function renderAnimation(request: AnimationStudioRenderRequest): Promise<v
             scene: snapshot.scene,
             mode: 'converging',
             seed: (0x6d2b79f5 ^ context.frame.frameIndex) >>> 0,
+            deepResolutionLock,
           },
           {
             width: context.resolution.width,
@@ -1032,7 +1473,7 @@ async function renderAnimation(request: AnimationStudioRenderRequest): Promise<v
       activeRenderer.invalidate();
       lastPickedGeometrySignature = '';
     }
-    modeController.forceConverging();
+    modeController.beginGeometryRefinement();
     cameraController.setFrozen(previousFrozen);
     capturePaused = false;
     lastFrameAt = performance.now();
@@ -1108,6 +1549,10 @@ function disposeApplication(): void {
     new DOMException('The application is closing.', 'AbortError'),
   );
   animationAbortController = null;
+  precisionJobAbortController?.abort(
+    new DOMException('The application is closing.', 'AbortError'),
+  );
+  precisionJobAbortController = null;
   if (cameraPathRecordingTimer !== null) {
     window.clearInterval(cameraPathRecordingTimer);
     cameraPathRecordingTimer = null;

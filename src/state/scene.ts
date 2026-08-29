@@ -12,7 +12,7 @@ export const DEFAULT_SCENE: SceneState = {
   focusScale: { octave: 0, fraction: 0 },
   lightingMode: 'geological-studio',
   labView: 'beauty',
-  denoiserEnabled: true,
+  denoiserEnabled: false,
   compositionGuide: 'none',
   landscape: {
     focusReal: { coefficient: '-743643887037151', exponent2: -50 },

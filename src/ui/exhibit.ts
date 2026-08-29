@@ -1,5 +1,10 @@
 import { PRESET_LIST } from '../state';
-import { MAX_PROCEDURAL_SHOT_DURATION_SECONDS } from '../animation';
+import {
+  MAX_PROCEDURAL_SHOT_DURATION_SECONDS,
+  type AnimationAssetManifest,
+  type AnimationProductionProgress,
+  type NormalizedFeatureBox,
+} from '../animation';
 import {
   DEFAULT_CAMERA_KEY_BINDINGS,
   getCameraPose,
@@ -25,6 +30,8 @@ import {
   controlRange,
 } from './controls';
 import type { NumericControlDefinition } from './controls';
+import { createAnimationLibrary } from './animation-library';
+import { createAutoTourControls } from './auto-tour-controls';
 import type {
   AnimationProgress,
   AnimationRecordingState,
@@ -33,6 +40,7 @@ import type {
   CreateExhibitUIOptions,
   ExhibitOverlay,
   ExhibitUI,
+  PrecisionFrontierDisplay,
   ProceduralShotKind,
 } from './types';
 
@@ -635,6 +643,26 @@ function isActiveAnimationProgress(progress: AnimationProgress | null): boolean 
   return phase === 'probing-codec' || phase === 'rendering' || phase === 'finalizing';
 }
 
+function isActiveAutoTourProgress(progress: AnimationProductionProgress | null): boolean {
+  if (progress === null) {
+    return false;
+  }
+  switch (progress.stage) {
+    case 'idle':
+    case 'completed':
+    case 'cancelled':
+    case 'failed':
+      return false;
+    default:
+      return true;
+  }
+}
+
+function minimumFinalDepthN(state: ApplicationState): number {
+  const log2Scale = state.scene.explorerScale.octave + state.scene.explorerScale.fraction;
+  return Math.min(Number.MAX_SAFE_INTEGER, Math.max(0, Math.ceil(-log2Scale)));
+}
+
 export function createExhibitUI(options: CreateExhibitUIOptions): ExhibitUI {
   const { root, canvas, initialState } = options;
   const presets = options.presets ?? PRESET_LIST;
@@ -650,8 +678,10 @@ export function createExhibitUI(options: CreateExhibitUIOptions): ExhibitUI {
   let cameraFrozen = false;
   let recordingState: AnimationRecordingState = { status: 'idle' };
   let animationProgress: AnimationProgress | null = null;
+  let autoTourProgress: AnimationProductionProgress | null = null;
   let recordActionPending = false;
   let renderRequestPending = false;
+  let autoTourRequestPending = false;
   let ownedAnimationVideoUrl: string | null = null;
 
   const shell = element('main', 'exhibit');
@@ -845,6 +875,38 @@ export function createExhibitUI(options: CreateExhibitUIOptions): ExhibitUI {
   lab.append(labBody);
 
   const animationStudio = createAnimationStudio();
+  const startAutoTour = callbacks.onStartAutoTour;
+  const autoTourControls = createAutoTourControls({
+    document: root.ownerDocument,
+    startDepthN: minimumFinalDepthN(initialState),
+    callbacks: {
+      onStart: startAutoTour === undefined
+        ? undefined
+        : async (request) => {
+            autoTourRequestPending = true;
+            updateAnimationControls();
+            try {
+              await startAutoTour(request);
+            } finally {
+              autoTourRequestPending = false;
+              updateAnimationControls();
+            }
+          },
+      onCancel: callbacks.onCancelAutoTour,
+      onRequestFeatureBias: callbacks.onRequestAutoTourFeatureBias,
+      onFeatureBiasChange: callbacks.onAutoTourFeatureBiasChange,
+    },
+  });
+  const animationLibrary = createAnimationLibrary({
+    document: root.ownerDocument,
+    actions: {
+      open: callbacks.onOpenAnimationAsset,
+      export: callbacks.onExportAnimationAsset,
+      retry: callbacks.onRetryAnimationAsset,
+      delete: callbacks.onDeleteAnimationAsset,
+    },
+    onActionError: callbacks.onAnimationAssetActionError,
+  });
   const controlsIntroduction = element(
     'p',
     'control-panel__section-summary',
@@ -1005,7 +1067,11 @@ export function createExhibitUI(options: CreateExhibitUIOptions): ExhibitUI {
   lab.open = true;
   addCategory('render-lab', 'Render Lab', [lab]);
   animationStudio.container.open = true;
-  addCategory('animation', 'Animation', [animationStudio.container]);
+  addCategory('animation', 'Animation', [
+    autoTourControls.element,
+    animationStudio.container,
+    animationLibrary.element,
+  ]);
 
   const selectCategory = (id: string): void => {
     categoryButtons.forEach((tab, categoryId) => {
@@ -1071,6 +1137,13 @@ export function createExhibitUI(options: CreateExhibitUIOptions): ExhibitUI {
   const orientationYaw = element('span', 'orientation-compass__yaw', 'Yaw +0.0°');
   const orientationPitch = element('span', 'orientation-compass__pitch', 'Pitch +0.0°');
   orientationOverlay.append(orientationYaw, orientationPitch);
+  const precisionFrontier = element('aside', 'precision-frontier');
+  precisionFrontier.hidden = true;
+  precisionFrontier.setAttribute('role', 'status');
+  precisionFrontier.setAttribute('aria-live', 'polite');
+  const precisionFrontierMessage = element('strong', 'precision-frontier__message');
+  const precisionFrontierDetail = element('span', 'precision-frontier__detail');
+  precisionFrontier.append(precisionFrontierMessage, precisionFrontierDetail);
   const overlay = createOverlay();
   const liveRegion = element('div', 'visually-hidden');
   liveRegion.setAttribute('role', 'status');
@@ -1085,6 +1158,7 @@ export function createExhibitUI(options: CreateExhibitUIOptions): ExhibitUI {
     compositionOverlay,
     reticleOverlay,
     orientationOverlay,
+    precisionFrontier,
     backdrop,
     panel,
     overlay.container,
@@ -1138,6 +1212,7 @@ export function createExhibitUI(options: CreateExhibitUIOptions): ExhibitUI {
     denoiser.checked = state.scene.denoiserEnabled;
     guide.value = state.scene.compositionGuide;
     compositionOverlay.dataset.guide = state.scene.compositionGuide;
+    autoTourControls.setStartDepthN(minimumFinalDepthN(state));
     movementRate.input.value = String(state.camera.movementRate);
     setText(movementRate.output, `${state.camera.movementRate.toFixed(2)} u/s`);
     const pose = getCameraPose(state.camera);
@@ -1222,6 +1297,14 @@ export function createExhibitUI(options: CreateExhibitUIOptions): ExhibitUI {
     setText(pixelInspection, text ?? 'No pixel selected.');
   }
 
+  function setPrecisionFrontier(display: PrecisionFrontierDisplay): void {
+    precisionFrontier.hidden = display.phase === 'hidden';
+    precisionFrontier.dataset.phase = display.phase;
+    setText(precisionFrontierMessage, display.message ?? '');
+    setText(precisionFrontierDetail, display.detail ?? '');
+    precisionFrontierDetail.hidden = !display.detail;
+  }
+
   function updateShotAmount(resetValue: boolean): void {
     const shot = animationStudio.shot.value as ProceduralShotKind;
     if (shot === 'orbit') {
@@ -1259,7 +1342,9 @@ export function createExhibitUI(options: CreateExhibitUIOptions): ExhibitUI {
 
   function updateAnimationControls(): void {
     const rendering = isActiveAnimationProgress(animationProgress);
-    const busy = rendering || renderRequestPending;
+    const autoTourActive = isActiveAutoTourProgress(autoTourProgress)
+      || autoTourRequestPending;
+    const busy = rendering || renderRequestPending || autoTourActive;
     const recordedSelected = animationStudio.source.value === 'recorded';
     const recordedReady = recordingState.status === 'ready';
     const recordingActive = recordingState.status === 'recording'
@@ -1271,7 +1356,7 @@ export function createExhibitUI(options: CreateExhibitUIOptions): ExhibitUI {
       || recordingState.status === 'recording'
       || recordingState.status === 'settling'
       || recordActionPending
-      || rendering;
+      || busy;
     animationStudio.stop.disabled =
       !callbacks.onStopRecording
       || recordingState.status !== 'recording'
@@ -1288,11 +1373,14 @@ export function createExhibitUI(options: CreateExhibitUIOptions): ExhibitUI {
       || busy
       || (recordedSelected && !recordedReady);
     animationStudio.cancel.disabled = !callbacks.onCancelAnimation || !rendering;
-    resetCameraButton.disabled = recordingActive || !callbacks.onResetCamera;
+    autoTourControls.setDisabled(
+      rendering || renderRequestPending || recordingActive || recordActionPending,
+    );
+    resetCameraButton.disabled = recordingActive || autoTourActive || !callbacks.onResetCamera;
     presetButtons.forEach((presetButton) => {
-      presetButton.disabled = recordingActive || !callbacks.onPresetSelect;
+      presetButton.disabled = recordingActive || autoTourActive || !callbacks.onPresetSelect;
     });
-    resetPresetButton.disabled = recordingActive || !callbacks.onResetPreset;
+    resetPresetButton.disabled = recordingActive || autoTourActive || !callbacks.onResetPreset;
   }
 
   function setCameraFrozen(frozen: boolean): void {
@@ -1355,6 +1443,21 @@ export function createExhibitUI(options: CreateExhibitUIOptions): ExhibitUI {
       progress === null ? 'Ready to render' : animationProgressLabel(progress),
     );
     updateAnimationControls();
+  }
+
+  function setAutoTourProgress(progress: AnimationProductionProgress | null): void {
+    autoTourProgress = progress;
+    autoTourRequestPending = false;
+    autoTourControls.setProductionProgress(progress);
+    updateAnimationControls();
+  }
+
+  function setAutoTourFeatureBias(box: NormalizedFeatureBox | null): void {
+    autoTourControls.setFeatureBias(box);
+  }
+
+  function setAnimationAssets(assets: readonly AnimationAssetManifest[]): void {
+    animationLibrary.setAssets(assets);
   }
 
   function releaseOwnedAnimationVideoUrl(): void {
@@ -1824,11 +1927,17 @@ export function createExhibitUI(options: CreateExhibitUIOptions): ExhibitUI {
     setRecordingState,
     setAnimationProgress,
     setAnimationVideo,
+    setAutoTourProgress,
+    setAutoTourFeatureBias,
+    setAnimationAssets,
     setPixelInspection,
+    setPrecisionFrontier,
     setPanelOpen,
     announce,
     destroy(): void {
       abortController.abort();
+      autoTourControls.destroy();
+      animationLibrary.destroy();
       releaseOwnedAnimationVideoUrl();
       shell.remove();
     },

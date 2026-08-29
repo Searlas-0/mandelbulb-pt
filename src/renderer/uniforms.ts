@@ -97,7 +97,13 @@ export function resolveTraceConfiguration(
 ): ResolvedTraceConfiguration {
   const normalized = normalizeTraceSettings(request);
   const pose = getCameraPose(request.camera);
-  const geometricDistance = pose.distance * Math.max(
+  const hintedDistance = request.surfaceDistanceHint;
+  const visibleDistance = hintedDistance !== undefined
+    && Number.isFinite(hintedDistance)
+    && hintedDistance > 0
+    ? Math.min(pose.distance, hintedDistance)
+    : pose.distance;
+  const geometricDistance = visibleDistance * Math.max(
     2 ** -120,
     Math.min(2 ** 120, binaryScaleApproximate(request.scene.focusScale)),
   );
@@ -271,6 +277,7 @@ export function createGeometrySignature(request: RenderRequest): string {
     request.scene.focusScale,
     request.scene.landscape,
     normalized.aperture,
+    request.surfaceDistanceHint ?? null,
     deepResolutionLockSignature(request.deepResolutionLock),
   ]);
 }

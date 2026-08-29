@@ -189,6 +189,16 @@ describe('renderer uniform normalization and packing', () => {
       phase: 0,
       deepArithmeticEnabled: true,
     });
+    const fixedFovClose = resolveTraceConfiguration({
+      ...classicRequest('converging'),
+      surfaceDistanceHint: 1e-8,
+    }, {
+      width: 2_560,
+      height: 1_440,
+      sampleIndex: 0,
+      phase: 0,
+      deepArithmeticEnabled: true,
+    });
     const unlocked = resolveTraceConfiguration(closeRequest, {
       width: 2_560,
       height: 1_440,
@@ -221,6 +231,11 @@ describe('renderer uniform normalization and packing', () => {
     );
     expect(settled.effectiveSteps).toBeGreaterThanOrEqual(384);
     expect(settled.precision.tier).toBe('deep');
+    expect(fixedFovClose.precision.pixelWorldSize).toBeCloseTo(
+      settled.precision.pixelWorldSize,
+      16,
+    );
+    expect(fixedFovClose.effectiveIterations).toBe(settled.effectiveIterations);
     expect(slot(uniforms, 12)[3]).toBe(1);
     expect(unlocked.precision.tier).toBe('deep-unavailable');
     expect(slot(unlockedUniforms, 12)[3]).toBe(0);
@@ -271,12 +286,14 @@ describe('renderer invalidation signatures', () => {
       ...request,
       camera: { ...request.camera, log2Distance: request.camera.log2Distance - 1 },
     };
+    const approached: RenderRequest = { ...request, surfaceDistanceHint: 0.01 };
 
     expect(createGeometrySignature(geometry)).not.toBe(createGeometrySignature(request));
     expect(createRadianceSignature(geometry)).toBe(createRadianceSignature(request));
     expect(createGeometrySignature(radiance)).toBe(createGeometrySignature(request));
     expect(createRadianceSignature(radiance)).not.toBe(createRadianceSignature(request));
     expect(createGeometrySignature(moved)).not.toBe(createGeometrySignature(request));
+    expect(createGeometrySignature(approached)).not.toBe(createGeometrySignature(request));
   });
 
   it('treats palette, bounce, and deterministic seed changes as radiance', () => {

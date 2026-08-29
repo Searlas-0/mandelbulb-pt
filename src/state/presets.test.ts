@@ -88,7 +88,7 @@ describe('presets', () => {
     const store = new ApplicationStateStore();
 
     expect(store.patchScene({ labView: 'normal' })).toBe('presentation');
-    expect(store.patchScene({ denoiserEnabled: false })).toBe('presentation');
+    expect(store.patchScene({ denoiserEnabled: true })).toBe('presentation');
     expect(store.patchScene({ wheelBehavior: 'magnify-focus' })).toBe('presentation');
     expect(store.patchScene({ explorerScale: { octave: -8, fraction: 0 } })).toBe(
       'presentation',

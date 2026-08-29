@@ -7,12 +7,25 @@ import type {
   Telemetry,
 } from '../state';
 import type {
+  AnimationAssetManifest,
+  AnimationProductionProgress,
+  NormalizedFeatureBox,
+} from '../animation';
+import type {
   OfflineQualityId,
   OfflineRenderProgress,
   OfflineResolutionId,
   WebMEncodingProgress,
 } from '../offline';
 import type { CameraKeyBindings } from '../camera';
+import type {
+  AutoTourFeatureBiasSelectionRequest,
+  AutoTourStartRequest,
+} from './auto-tour-controls';
+import type {
+  AnimationLibraryActionContext,
+  AnimationLibraryActionHandler,
+} from './animation-library';
 
 export type ProceduralShotKind = 'zoom' | 'orbit' | 'pan';
 
@@ -62,6 +75,12 @@ export interface PerformancePreferences {
   readonly quality: number;
 }
 
+export interface PrecisionFrontierDisplay {
+  readonly phase: 'hidden' | 'prompt' | 'building' | 'validating' | 'locked' | 'failed';
+  readonly message?: string;
+  readonly detail?: string;
+}
+
 export type ExhibitOverlay =
   | { kind: 'hidden' }
   | {
@@ -89,6 +108,20 @@ export interface ExhibitUICallbacks {
   onPerformancePreferencesChange?: (patch: Partial<PerformancePreferences>) => void;
   onRenderAnimation?: (request: AnimationStudioRenderRequest) => void | Promise<void>;
   onCancelAnimation?: () => void;
+  onStartAutoTour?: (request: AutoTourStartRequest) => void | PromiseLike<void>;
+  onCancelAutoTour?: () => void | PromiseLike<void>;
+  onRequestAutoTourFeatureBias?: (
+    request: AutoTourFeatureBiasSelectionRequest,
+  ) => NormalizedFeatureBox | null | PromiseLike<NormalizedFeatureBox | null>;
+  onAutoTourFeatureBiasChange?: (box: NormalizedFeatureBox | null) => void;
+  onOpenAnimationAsset?: AnimationLibraryActionHandler;
+  onExportAnimationAsset?: AnimationLibraryActionHandler;
+  onRetryAnimationAsset?: AnimationLibraryActionHandler;
+  onDeleteAnimationAsset?: AnimationLibraryActionHandler;
+  onAnimationAssetActionError?: (
+    error: unknown,
+    context: AnimationLibraryActionContext,
+  ) => void;
   onInteractionStart?: () => void;
   onInteractionEnd?: () => void;
   onPanelVisibilityChange?: (open: boolean) => void;
@@ -113,7 +146,11 @@ export interface ExhibitUI {
   setRecordingState(state: AnimationRecordingState): void;
   setAnimationProgress(progress: AnimationProgress | null): void;
   setAnimationVideo(video: AnimationVideoSource | null): void;
+  setAutoTourProgress(progress: AnimationProductionProgress | null): void;
+  setAutoTourFeatureBias(box: NormalizedFeatureBox | null): void;
+  setAnimationAssets(assets: readonly AnimationAssetManifest[]): void;
   setPixelInspection(text: string | null): void;
+  setPrecisionFrontier(display: PrecisionFrontierDisplay): void;
   setPanelOpen(open: boolean, moveFocus?: boolean): void;
   announce(message: string): void;
   destroy(): void;

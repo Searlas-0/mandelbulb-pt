@@ -625,7 +625,9 @@ fn scene_distance(local_point: vec3f) -> DistanceResult {
 
 fn accepted_epsilon(distance_along_ray: f32, secondary: bool) -> f32 {
   let full_height = max(f32(uniforms.full_resolution_tile_origin.y), 1.0);
-  let footprint = 2.0 * max(distance_along_ray, 0.25) * uniforms.camera_pivot_lo_fov.w / full_height;
+  // The focal point is mathematical, not a finite camera body: footprint
+  // follows the actual ray distance all the way into sub-pixel crevices.
+  let footprint = 2.0 * max(distance_along_ray, 1e-12) * uniforms.camera_pivot_lo_fov.w / full_height;
   let scale = max(abs(uniforms.camera_pivot_hi_scale.w), 1e-30);
   let requested = uniforms.camera_right_epsilon.w / scale;
   var epsilon = max(uniforms.camera_forward_precision.w, min(requested, 0.25 * footprint));

@@ -145,6 +145,11 @@ test('renders the exhibit, applies controls and presets, and exports a PNG', asy
     .toBeGreaterThan(0);
 
   await page.getByRole('tab', { name: 'Animation', exact: true }).click();
+  const autoTour = page.getByRole('region', { name: 'Automatic depth tour' });
+  const animationLibrary = page.getByRole('region', { name: 'Animation library' });
+  await expect(autoTour).toBeVisible();
+  await expect(autoTour.getByLabel('Final binary depth (N)')).toBeVisible();
+  await expect(animationLibrary).toContainText('No saved animations yet.');
   const recordButton = page.getByRole('button', { name: 'Record', exact: true });
   const stopButton = page.getByRole('button', { name: 'Stop', exact: true });
   await recordButton.click();

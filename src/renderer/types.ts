@@ -24,6 +24,8 @@ export interface RenderRequest {
   readonly mode: RendererMode;
   /** Optional deterministic salt for repeatable captures. */
   readonly seed?: number;
+  /** Conservative visible-surface distance used only for LOD and precision policy. */
+  readonly surfaceDistanceHint?: number;
   /** Explicit committed authorization for deep arithmetic/reference use. */
   readonly deepResolutionLock?: DeepResolutionLockToken | null;
 }
