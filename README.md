@@ -46,7 +46,16 @@ WebGPU generally requires a secure context when deployed; `localhost` is accepte
 
 ### Mandelbulb
 
-The Mandelbulb generalizes the iteration idea behind the Mandelbrot set using an integer spherical power map. Starting at the sampled point, the orbit is iterated until it escapes or reaches the configured iteration limit. The orbit and its derivative produce an exterior distance estimate that the ray marcher uses to approach the visible surface.
+The Mandelbulb generalizes the iteration idea behind the Mandelbrot set using the canonical polar-angle spherical power convention. For
+
+```text
+z = r (sin θ cos φ, sin θ sin φ, cos θ),
+θ = atan2(√(x² + y²), z),       φ = atan2(y, x),
+Pₙ(z) = rⁿ (sin(nθ) cos(nφ), sin(nθ) sin(nφ), cos(nθ)),
+z₀ = 0,                 zₖ₊₁ = Pₙ(zₖ) + c.
+```
+
+Here `θ` is the polar angle measured from `+z`, while `φ` is the azimuth measured from `+x`; azimuth is immaterial on the polar axis. The shader evaluates this same map with Cartesian integer complex powers, avoiding inverse-trigonometric branch seams without changing the formula. The sampled parameter `c` belongs to the degree-`n` Mandelbulb when this orbit remains bounded. The demo evaluates a finite escape orbit and a radial derivative surrogate to obtain an exterior distance estimate that guides ray marching toward the visible surface. This estimate is neither an exact signed-distance function nor a guaranteed conservative distance bound.
 
 This is an implicit procedural surface: the program does not construct and store a global triangle mesh. Only field values needed by current camera, shadow, and bounce rays are evaluated.
 
@@ -87,7 +96,7 @@ The landscape provides a more literal view of complex-plane structure, while the
 | Release right mouse / `Esc` | Cancel target framing |
 | `F` | Freeze or unfreeze the camera; accumulation continues while frozen |
 | `R` | Reset the camera |
-| `G` when prompted | Build and validate the next exact precision domain |
+| `G` when prompted | Toggle the optional deep-precision domain; the binding is configurable |
 | Shift-click a pixel | Inspect that pixel in Render Lab |
 
 With a gamepad, the left stick moves, the right stick looks, triggers dolly, bumpers move vertically, a stick button boosts, and `A` toggles freeze. Stick input uses a radial `0.12` deadzone, cubic response, and about `0.12` seconds of smoothing in normal exploration.
@@ -98,9 +107,11 @@ The wheel is a translation, not a lens zoom and not a second scale-control mode.
 
 ### Scale-aware navigation and collision
 
-Movement is view-relative. A configurable base speed is multiplied by a proximity factor derived from the latest visible surface plane. The factor tends toward zero at the surface and is approximately relative-scale preserving, so entering a crevice makes movement finer without introducing a separate finite-sized camera. A swept plane backstop removes only the component that would cross the most recent surface; tangential and outward motion remain available.
+Movement is view-relative. After each completed geometry pass, one nonblocking GPU readback samples a seven-ray, centre-weighted stencil from the visible geometry buffer. The closest valid hit defines a local surface plane. Inward and tangential speed are capped by `d_safe / 0.85 s`, so the multiplier tends linearly to zero at the sampled surface and entering a crevice makes movement finer without introducing a separate finite-sized camera. The outward component stays available at contact so the camera can recover.
 
-Collision is intentionally a navigation aid, not a proof that wall crossing is impossible. The integrated live constraint uses the most recent visible surface point and normal as a local plane. A stale hit, thin feature, strongly curved surface, unseen wall, or inaccurate distance estimate can defeat that approximation.
+The centre sample—not the closest off-axis sample—remains authoritative for wheel-dolly convergence and projected-depth/magnification telemetry.
+
+Collision is intentionally a navigation aid, not a proof that wall crossing is impossible. The readback never blocks an animation frame, and a sample is discarded once its pose or scene validity region is left. A stale hit, thin feature, strongly curved surface, unseen wall, or inaccurate distance estimate can still defeat the local-plane approximation.
 
 ### Right-side tool panel
 
@@ -138,7 +149,7 @@ The stationary integrator includes:
 
 There is no configured stationary sample cap. Accumulation continues while camera, geometry, material, and radiance inputs remain unchanged. “Uncapped” here is practical rather than mathematical: JavaScript counters, GPU buffers, running floating-point statistics, device lifetime, and browser lifetime are all finite.
 
-As the camera approaches a surface, stationary rendering increases the fractal orbit budget toward 256 iterations and the primary march budget toward 512 steps. The displayed image is capped at a settled pixel budget of 2560 × 1440. A nonzero aperture enables stochastic thin-lens depth of field; aperture zero gives a sharp pinhole camera.
+As the camera approaches a surface, stationary rendering increases the fractal orbit budget toward 256 iterations and the primary march budget toward 512 steps, rising to 768 in the triple-single tier. The displayed image is capped at a settled pixel budget of 2560 × 1440. A nonzero aperture enables stochastic thin-lens depth of field; aperture zero gives a sharp pinhole camera.
 
 The default is a sharp pinhole view with the denoiser disabled. The optional clean-view filter is depth- and normal-aware and its contribution falls as sample count grows. **Raw accumulation** in Render Lab is never filtered. Presentation uses an ACES-style tone map followed by sRGB transfer; changing exposure is presentation-only and does not restart accumulation.
 
@@ -169,13 +180,15 @@ The edge-aware denoiser toggle affects only the clean beauty view. Composition o
 
 Shift-clicking a pixel reports its hit distance, distance estimate, orbit iteration and classification, march work and refinement, normal, raw radiance, sample count, variance, and transport components. The shown bounce sequence is a diagnostic schematic assembled from the current pixel data; it is not a stored history of the exact random vertices from every accumulated path.
 
-## Precision frontier and checkpoints
+## Optional deep precision and reference perturbation
 
-The application compares estimated arithmetic error against three independent quantities: the visible pixel footprint, the accepted surface epsilon, and an explicit arithmetic-error budget. Hysteresis prevents the warning from flickering around a threshold. When one of those budgets is exhausted, a **Precision frontier · G resolve deeper** prompt appears. Inward travel is held at that point, but lateral and outward movement still work.
+The application compares estimated arithmetic error against three independent quantities: the visible pixel footprint, the accepted surface epsilon, and an explicit arithmetic-error budget. Hysteresis prevents the warning from flickering around a threshold. When one of those budgets is exhausted, the UI offers an optional, configurable precision action (default `G`). The Controls tab calls it **Deep precision** for the Mandelbulb and **Reference perturbation** for the Mandelbrot landscape. Inward travel is held at the unresolved frontier, but lateral and outward movement still work.
 
-Pressing `G` freezes the current exact chart focus and constructs the next domain. Every domain covers **12 binary depth stops** and is built with a **64-bit guard**. The candidate is not used merely because construction returned: its packed orbit error, lineage, iteration coverage, scale interval, and exact centre must validate first. `Esc` cancels construction. Leaving the committed spatial, depth, scale, or lineage domain releases the lock and causes a new prompt when appropriate.
+For the landscape, enabling the action freezes the exact chart focus and constructs a reference-perturbation domain. Every such domain covers **12 binary depth stops** and is built with a **64-bit guard**. The candidate is not used merely because construction returned: its packed orbit error, lineage, iteration coverage, scale interval, and exact centre must validate first. `Esc` cancels construction. Leaving its committed spatial, depth, scale, or lineage region releases it and causes a new prompt when appropriate.
 
-The lock authorizes settled work only. Motion continues with a bounded direct renderer so navigation remains interactive; a committed landscape frame uses the host-built fixed-point reference and exponent-scaled GPU perturbation, then refines ray-marched geometry at the requested screen footprint. The three-dimensional Mandelbulb instead uses its available compensated absolute-coordinate distance estimator. A lock is therefore not a claim that either fractal or its distance estimate has become mathematically exact.
+The Mandelbulb action is different: `G` authorizes a finite **40-binary-stop** expansion-precision window and saves the entry pose. The renderer begins with its ordinary `f32` geometry, then selects double-single or triple-single absolute-coordinate arithmetic as the projected pixel footprint crosses conservative precision thresholds. The policy budgets about 44 effective bits for the double-single coordinate/recurrence expansion and 62 guarded bits for the triple-single expansion. The expensive triple-single path-transport pipeline is compiled lazily during this explicit `G` validation, rather than consuming startup resources for users who remain in the ordinary tier. Settled refinement first displays one `f32` geometric baseline, then replaces it with the active compensated tier so the transition does not silently redefine the bulb. Pressing `G` again returns to the saved entry pose. This is not Mandelbrot-style perturbation or arbitrary precision.
+
+The engineering target for the interactive bulb is an order of **10¹³× displayed magnification**. Telemetry reports `M = 3.4 / d_proj`, where `d_proj = min(d_chart, d_center)`, `d_chart = camera distance × focus scale`, and `d_center` is the forward-axis depth reconstructed from a usable fresh centre-plane hit. Without such a hit, `d_proj = d_chart`. It is therefore an approximate target rather than a universal guarantee: viewport height, field of view, pivot magnitude, finite orbit convergence, and the GPU precision self-test determine the actual frontier. The deep session works in both navigation and settled rendering; only the landscape keeps motion on a bounded direct proxy and reserves reference perturbation for settled work. Neither scene makes its membership test or distance estimate mathematically exact.
 
 ## Cinematic recording, automatic tours, and offline rendering
 
@@ -224,15 +237,16 @@ When supplied locally, `references/GIVoxels-pg2011-authors.pdf` is Crassin et al
 
 The application supports deeper and more stable exploration than a single fixed-resolution mesh, but it does not provide a mathematically infinite or arbitrary-precision render.
 
-- The Mandelbulb formula is an exterior distance **estimate**, not an exact signed-distance function or a proven lower bound. Safety factors reduce overshoot; they cannot guarantee exact sphere tracing.
-- Live deep Mandelbulb arithmetic uses compensated high/low `f32` operations—roughly double-single precision—after a startup GPU self-test. It is not an arbitrary-length multi-limb implementation. Telemetry reports `f32`, `deep`, `limit`, or `deep unavailable` rather than silently promising detail.
+- The Mandelbulb formula is an exterior distance **estimate**, not an exact signed-distance function or a proven lower bound. Safety factors reduce overshoot, but they cannot provide the formal guarantee of sphere tracing an exact SDF; the demo therefore describes this traversal as DE-guided ray marching.
+- The Mandelbulb begins with direct `f32` geometry. Its optional `G` session composes two `f32` components for double-single coordinates and three for triple-single coordinates, using conservative coordinate/recurrence expansion budgets of about 44 and 62 effective bits. A startup GPU self-test compares the expansion recurrence with a binary64 evaluation of the same canonical power map and separately verifies cancellation and third-limb multiplication; failure leaves deep precision unavailable. Camera-relative ray coordinates avoid adding a tiny ray step to an order-one origin in plain `f32`. The host camera anchor is still supplied by JavaScript binary64, however, so three GPU limbs preserve its split representation but cannot invent anchor bits that were never present. Escape decisions, orbit-trap diagnostics, the returned distance-estimate scalar, and ray-march distances remain finite `f32` values; **Triple-single** names the coordinate tier, not a fully 62-bit render. Telemetry explicitly reports **f32**, **Double-single**, **Triple-single**, **Precision limit**, or **Deep unavailable**. These are fixed-width expansions, not arbitrary-length multi-limb arithmetic.
+- The bulb's approximately `10^13×` interactive target is a design scale, not a proof of resolvable fractal detail. The enabled window spans at most 40 binary stops from its saved entry scale and can stop earlier when the triple-single pixel-footprint floor or the guarded binary64 host-camera anchor floor is reached. Iteration count and distance-estimator error may become limiting before coordinate spacing does.
 - Exact V3 paths can preserve dyadic positions and split binary scales after an ordinary `number` would lose the displacement. That storage representation does not make the distance estimator arbitrary precision. In particular, automatic 3D Mandelbulb production is capped at `N = 40` (`2^-40`) because the current shader has no exact checkpoint-origin term for its absolute three-dimensional recurrence.
-- A settled Mandelbrot landscape below the direct-precision threshold builds a cached fixed-point `BigInt` reference orbit at the exact dyadic complex focus. Each accepted domain spans 12 binary stops and adds 64 guard bits. Precision grows with requested depth plus that guard, up to the provider's configured 4096-bit bound; the automatic-tour UI applies the stricter `N = 4000` host guard. The GPU evaluates visible rays with exponent-scaled perturbations, so a viewport delta such as `2^-800` never has to exist as an ordinary `f32`. This is a one-dimensional host reference calculation, not CPU full-frame rendering.
+- A settled Mandelbrot landscape below the direct-precision threshold builds a cached fixed-point `BigInt` reference orbit at the exact dyadic complex focus. Each accepted domain spans 12 binary stops and adds 64 guard bits. Precision grows with requested depth plus that guard, up to the provider's configured 4096-bit bound; the automatic-tour UI applies the stricter `N = 4000` host guard. Orbit construction yields between small chunks so `Esc`, motion, scene changes, and disposal can abort obsolete work. The GPU evaluates visible rays with exponent-scaled perturbations, so a viewport delta such as `2^-800` never has to exist as an ordinary `f32`. This is a one-dimensional host reference calculation, not CPU full-frame rendering.
 - Moving deep landscape frames deliberately use a bounded direct local proxy. Only settled frames are authorized to use the committed perturbation reference and higher geometry/refinement budgets. The live proxy can plateau beyond its direct exponent range, while the next stationary frame resolves the requested chart. GPU perturbation deltas, the 256-iteration reference coverage, reference exhaustion, spatial chart radius, and the host bit bound are still finite. Render Lab reports domain exit or exhaustion rather than presenting it as certified geometry.
-- At the interactive precision frontier, inward travel is paused until `G` successfully builds and validates a reference. Lateral and outward motion are left available. A committed reference is released on depth, spatial, focus, scale, scene, or lineage exit, so it cannot silently authorize a different chart.
+- At the interactive precision frontier, inward travel is paused until the configured deep-precision action (default `G`) successfully enables the scene-appropriate domain. Lateral and outward motion remain available. A committed landscape reference is released on depth, spatial, focus, scale, scene, or lineage exit, so it cannot silently authorize a different chart.
 - Orbit iterations, march steps, path interactions, image resolution, and numeric epsilons remain finite. At extreme scale, epsilon floors and coordinate conversion dominate.
 - Path tracing here means tracing random camera paths through surfaces found by ray marching. It is not forward photon mapping, and darkness does not allow geometry to be skipped safely because rays still need geometry to determine visibility.
-- Collision is based on a local, latest-hit proxy and therefore cannot guarantee that the camera never crosses every fractal wall.
+- Collision is based on a seven-ray, camera-visible latest-hit proxy and therefore cannot guarantee that the camera never crosses every fractal wall, especially an off-screen or sub-stencil feature.
 
 These limits are exposed because they are part of the numerical story: apparent detail is meaningful only while recurrence precision, distance estimation, screen-space tolerance, and sampling support it.
 
@@ -243,7 +257,7 @@ The print-ready [poster PDF](poster/mandelbulb-poster.pdf) and editable [LuaLaTe
 | Row | Column 1 | Column 2 | Column 3 |
 | --- | --- | --- | --- |
 | I — Fractal dynamics | Quadratic Mandelbrot set | Exterior-distance landscape | Mandelbulb |
-| II — Implicit geometry | Exact SDF versus fractal DE | Pixel-scale sphere tracing | Normals, visible geometry, and collision |
+| II — Implicit geometry | Exact SDF versus fractal DE | Pixel-scale DE-guided ray marching | Normals, visible geometry, and collision |
 | III — Light transport | Rendering equation and physical material | NEE, MIS, and Russian roulette | Camera-relative light and continuing accumulation |
 
 The poster includes mathematical figures and concise explanations intended to stand on their own beside the demo. It requires LuaLaTeX, `latexmk`, and the packages referenced by `poster/main.tex`, including `beamerposter`, `fontspec`, `unicode-math`, TikZ, and `qrcode`.
