@@ -53,13 +53,13 @@ export const CONTROL_SECTIONS: readonly ControlSectionDefinition[] = [
   {
     id: 'shape',
     title: 'Shape',
-    summary: 'Adjust the spherical power map and the detail retained by the escape orbit.',
+    summary: 'Adjust the canonical spherical power map and the detail retained by the escape orbit.',
     includesPalette: true,
     controls: [
       {
         key: 'power',
         label: 'Power',
-        help: 'Integer exponent n in the algebraic spherical power map P\u2099.',
+        help: 'Integer exponent n in the canonical polar-angle power map P\u2099.',
         step: 1,
         format: (value) => integer.format(value),
       },

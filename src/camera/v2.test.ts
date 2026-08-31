@@ -17,6 +17,7 @@ import {
 } from './scale';
 import {
   collisionRadiusForScale,
+  constrainDisplacementToSurfacePlane,
   projectDisplacementOntoSurface,
   proximitySpeedScale,
   resolveSlidingCollision,
@@ -105,6 +106,52 @@ describe('scale-aware collision and proximity', () => {
     expect(result.position[0]).toBeGreaterThan(0.8);
     expect(result.position[2]).toBeGreaterThanOrEqual(0.25);
     expect(result.contacts).toEqual([[0, 0, 1]]);
+  });
+
+  it('uses the linear d / 0.85 s proximity law and never crosses the sampled plane', () => {
+    const plane = {
+      point: [0, 0, 0] as [number, number, number],
+      normal: [0, 0, 1] as [number, number, number],
+    };
+    const slowed = constrainDisplacementToSurfacePlane(
+      [0, 0, 0.425],
+      [0, 0, -1],
+      plane,
+      0.1,
+    );
+    expect(slowed).toEqual([0, 0, -0.05]);
+
+    const fullSpeed = constrainDisplacementToSurfacePlane(
+      [0, 0, 0.85],
+      [0.1, 0, 0],
+      plane,
+      0.1,
+    );
+    expect(fullSpeed).toEqual([0.1, 0, 0]);
+
+    const tangentNearContact = constrainDisplacementToSurfacePlane(
+      [0, 0, 0.085],
+      [0.1, 0, 0],
+      plane,
+      0.1,
+    );
+    expect(tangentNearContact).toEqual([0.01, 0, 0]);
+
+    expect(constrainDisplacementToSurfacePlane(
+      [0, 0, 0],
+      [0.1, 0, 0.1],
+      plane,
+      0.1,
+    )).toEqual([0, 0, 0.1]);
+
+    const delayedFrame = constrainDisplacementToSurfacePlane(
+      [0, 0, 0.1],
+      [0, 0, -1],
+      plane,
+      10,
+    );
+    expect(delayedFrame[2]).toBeGreaterThan(-0.1);
+    expect(0.1 + delayedFrame[2]).toBeGreaterThan(0);
   });
 });
 

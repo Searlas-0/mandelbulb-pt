@@ -2,7 +2,8 @@ import type { CameraState, Vec3 } from '../state/types';
 
 export const WORLD_UP: Vec3 = [0, 0, 1];
 export const MAX_CAMERA_PITCH_DEGREES = 89;
-export const MIN_LOG2_DISTANCE = -40;
+/** Serialization/safety floor; the runtime precision frontier is stricter. */
+export const MIN_LOG2_DISTANCE = -64;
 export const MAX_LOG2_DISTANCE = Math.log2(50);
 export const MIN_CAMERA_DISTANCE = 2 ** MIN_LOG2_DISTANCE;
 export const MAX_CAMERA_DISTANCE = 2 ** MAX_LOG2_DISTANCE;

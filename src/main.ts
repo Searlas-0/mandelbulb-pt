@@ -7,7 +7,7 @@ import {
   binaryScaleToLog2,
   CameraController,
   cameraBasisFromQuaternion,
-  centerRayPoint,
+  constrainDisplacementToSurfacePlane,
   getCameraPose,
   exactVec3FromNumber,
   legacyCameraToV2,
@@ -42,6 +42,7 @@ import {
   createZoomShot,
   MAX_CAMERA_PATH_DURATION_SECONDS,
   MAX_CAMERA_PATH_SETTLING_SECONDS,
+  MANDELBULB_LEGACY_DEPTH_FLOOR,
   planAutoTourPath,
   requireActiveCheckpointProjection,
   validateCameraPathV3,
@@ -75,6 +76,7 @@ import {
 } from './offline';
 import {
   ApplicationStateStore,
+  binaryScaleApproximate,
   binaryScaleLog2,
   clampSettings,
   computeRenderResolution,
@@ -145,9 +147,23 @@ let slowFlightFrames = 0;
 let fastFlightFrames = 0;
 let scaleCooldownUntil = 0;
 let lastPickedGeometrySignature = '';
-let latestSurfacePlane: {
-  point: [number, number, number];
-  normal: [number, number, number];
+let surfaceProximityRevision = 0;
+let surfaceProbeInFlight = false;
+let latestSurfaceProximity: {
+  readonly geometrySignature: string;
+  readonly sampleCamera: CameraState;
+  readonly sampleSceneScale: number;
+  readonly validityRadius: number;
+  readonly nearestPlane: {
+    readonly point: [number, number, number];
+    readonly normal: [number, number, number];
+    readonly safetyDistance: number;
+  } | null;
+  readonly centerPlane: {
+    readonly point: [number, number, number];
+    readonly normal: [number, number, number];
+    readonly safetyDistance: number;
+  } | null;
 } | null = null;
 let cameraPathRecorder: AppliedCameraPathRecorderV2 | null = null;
 let cameraPathRecordingStartedAt = 0;
@@ -165,6 +181,13 @@ let cancelAutomaticTourRun: (() => void) | null = null;
 let activeFeatureSelectionCancel: (() => void) | null = null;
 let cancelDollyTargetMode: (() => void) | null = null;
 let deepResolutionLock: DeepResolutionLockToken | null = null;
+let deepPrecisionEntry: {
+  readonly sceneKind: ApplicationState['scene']['kind'];
+  readonly camera: CameraState;
+  readonly explorerScale: ApplicationState['scene']['explorerScale'];
+  readonly focusScale: ApplicationState['scene']['focusScale'];
+} | null = null;
+let deepPrecisionLimitReached = false;
 let projectedExactViewScale: CameraStateV2['explorerScale'] | null = null;
 let referenceAtlas: ReferenceAtlas = createReferenceAtlas();
 let precisionRevision = 0;
@@ -256,10 +279,16 @@ const ui = createExhibitUI({
       selectPreset(presetId);
     },
     onResetCamera(): void {
+      if (cameraGlobalActionsLocked()) {
+        return;
+      }
       markInteraction();
       cameraController.reset();
     },
     onToggleFreeze(frozen): void {
+      if (cameraGlobalActionsLocked()) {
+        return;
+      }
       cameraController.setFrozen(frozen);
     },
     onResetPreset(presetId): void {
@@ -328,11 +357,18 @@ const cameraController = new CameraController(canvas, {
   resetState: initialState.camera,
   getFovDegrees: () => store.state.settings.fovDegrees,
   onInteraction: markInteraction,
-  onResolvePrecision(): void {
-    void resolvePrecisionFrontier();
+  onToggleDeepPrecision(): void {
+    void toggleDeepPrecision();
+  },
+  canUseGlobalAction(): boolean {
+    return !cameraGlobalActionsLocked();
   },
   constrainMovement: constrainCameraMovement,
-  onChange(camera): void {
+  onChange(camera, kind): void {
+    if (kind === 'reset') {
+      cancelDollyTargetMode?.();
+      resetPrecisionWorkflow();
+    }
     store.setCamera(camera);
   },
   onFreezeChange(frozen): void {
@@ -346,12 +382,15 @@ const unsubscribeStore = store.subscribe((change) => {
 
   if (change.source === 'preset') {
     cameraController.setState(change.state.camera, true);
-    latestSurfacePlane = null;
   }
 
   if (change.invalidation === 'geometry') {
     renderer?.invalidate();
-    lastPickedGeometrySignature = '';
+    // A sampled world-space plane remains useful across a small camera move;
+    // scene/shape changes invalidate it immediately.
+    if (change.source !== 'camera') {
+      invalidateSurfaceProximity();
+    }
   } else if (change.invalidation === 'radiance') {
     renderer?.invalidateRadiance();
   }
@@ -420,11 +459,21 @@ function resetPrecisionWorkflow(): void {
     new DOMException('The scene chart changed.', 'AbortError'),
   );
   deepResolutionLock = null;
+  deepPrecisionEntry = null;
+  deepPrecisionLimitReached = false;
   projectedExactViewScale = null;
   referenceAtlas = createReferenceAtlas();
   precisionFrontierState = createPrecisionFrontierState(lastPrecisionObservation);
   ui.setPrecisionFrontier({ phase: 'hidden' });
+  invalidateSurfaceProximity();
   renderer?.invalidate();
+}
+
+function invalidateSurfaceProximity(): void {
+  surfaceProximityRevision += 1;
+  latestSurfaceProximity = null;
+  lastPickedGeometrySignature = '';
+  cameraController.clearCenterSurfacePick();
 }
 
 function markInteraction(): void {
@@ -451,41 +500,26 @@ function constrainCameraMovement(
     }
   }
 
-  const plane = latestSurfacePlane;
-  if (plane === null) {
+  const proximity = latestSurfaceProximity;
+  if (
+    proximity === null
+    || proximity.nearestPlane === null
+    || !surfaceProximityIsFresh(previous, proximity)
+  ) {
     return {
       ...requested,
       pivot: addVec3(previous.pivot, displacement),
     };
   }
+  const plane = proximity.nearestPlane;
 
-  const start = getCameraPose(previous).position;
-  const relative = subtractVec3(start, plane.point);
-  const signedDistance = relative[0] * plane.normal[0]
-    + relative[1] * plane.normal[1]
-    + relative[2] * plane.normal[2];
-  const requestedDistance = Math.hypot(...displacement);
-  const requestedSpeed = requestedDistance / Math.max(1 / 240, context.deltaSeconds);
-  const clearance = Math.max(0, signedDistance);
-  const speedScale = requestedSpeed <= 0
-    ? 1
-    : Math.min(1, (2 * clearance) / requestedSpeed);
-  displacement = scaleVec3(displacement, speedScale);
-
-  // A swept analytic plane test is the final backstop: inward motion stops at
-  // the focal point while tangent/outward motion remains available.
-  const inward = displacement[0] * plane.normal[0]
-    + displacement[1] * plane.normal[1]
-    + displacement[2] * plane.normal[2];
-  if (inward < 0) {
-    const allowedInward = -clearance * (1 - 1e-9);
-    if (inward < allowedInward) {
-      displacement = addVec3(
-        displacement,
-        scaleVec3(plane.normal, allowedInward - inward),
-      );
-    }
-  }
+  displacement = constrainDisplacementToSurfacePlane(
+    renderCameraOrigin(previous, store.state.scene),
+    displacement,
+    plane,
+    context.deltaSeconds,
+    { safetyDistance: plane.safetyDistance },
+  );
   return {
     ...requested,
     pivot: addVec3(previous.pivot, displacement),
@@ -556,6 +590,7 @@ async function renderFrame(timestamp: number): Promise<void> {
       scene: state.scene,
       mode: modeUpdate.mode,
       surfaceDistanceHint: currentSurfaceDistanceHint(state.camera),
+      projectionDistanceHint: currentProjectionDistanceHint(state.camera),
       deepResolutionLock,
       ...(state.scene.kind === 'mandelbrot-landscape'
         && projectedExactViewScale !== null
@@ -574,10 +609,13 @@ async function renderFrame(timestamp: number): Promise<void> {
     canvas.dataset.samples = String(result.samples);
     canvas.dataset.geometry = result.geometryStatus;
     canvas.dataset.precision = result.precisionTier;
+    canvas.dataset.deepPrecision = String(activeRenderer.supportsDeepPrecision);
     updateTelemetry(result, resolution);
     updatePrecisionFrontier(result, request);
     updateFlightQuality(result, timestamp);
-    await updateCenterSurfacePick(activeRenderer, request, result);
+    // Navigation readback is deliberately decoupled from the frame loop: a
+    // mapAsync queue drain must never serialize live camera input.
+    void updateCenterSurfacePick(activeRenderer, request, result).catch(() => undefined);
 
     if (
       modeController.stage === 'geometry-refining'
@@ -619,63 +657,87 @@ async function updateCenterSurfacePick(
 ): Promise<void> {
   if (
     !result.submitted
-    || result.mode !== 'converging'
-    || result.geometryStatus !== 'full'
+    || surfaceProbeInFlight
+    || (result.mode !== 'flight' && result.geometryStatus !== 'full')
   ) {
     return;
   }
 
   const signature = createGeometrySignature(request);
-  if (signature === lastPickedGeometrySignature) {
+  const pickKey = `${signature}:${result.mode}:${result.geometryStatus}`;
+  if (pickKey === lastPickedGeometrySignature) {
     return;
   }
-  lastPickedGeometrySignature = signature;
-  const pick = await activeRenderer.pickSurface();
-  if (activeRenderer !== renderer || disposed) {
-    return;
-  }
-  const current = store.state;
-  const currentSignature = createGeometrySignature({
-    camera: current.camera,
-    settings: current.settings,
-    scene: current.scene,
-    mode: 'converging',
-    surfaceDistanceHint: currentSurfaceDistanceHint(current.camera),
-    deepResolutionLock,
-    ...(current.scene.kind === 'mandelbrot-landscape' && projectedExactViewScale !== null
-      ? { exactViewScale: projectedExactViewScale }
-      : {}),
-  });
-  if (currentSignature === signature) {
-    if (pick === null) {
-      latestSurfacePlane = null;
-      cameraController.setCenterSurfacePick(null);
+  const revision = surfaceProximityRevision;
+  lastPickedGeometrySignature = pickKey;
+  surfaceProbeInFlight = true;
+  try {
+    const probe = await activeRenderer.probeVisibleSurfaces();
+    if (
+      activeRenderer !== renderer
+      || disposed
+      || revision !== surfaceProximityRevision
+      || lastPickedGeometrySignature !== pickKey
+    ) {
       return;
     }
-    const point = centerRayPoint(current.camera, pick.distance);
-    if (point === null) {
-      cameraController.setCenterSurfacePick(pick);
+    const current = store.state;
+    const requestOrigin = renderRequestCameraOrigin(request);
+    const sceneScale = binaryScaleApproximate(request.scene.focusScale);
+    const nearestDistance = probe.nearest?.distance ?? probe.center?.distance ?? 0;
+    const epsilon = Math.max(
+      probe.nearest?.surfaceEpsilon ?? 0,
+      probe.center?.surfaceEpsilon ?? 0,
+    );
+    const hostFloor = ulpAtMagnitude(
+      Math.max(1, ...request.camera.pivot.map(Math.abs)),
+      52,
+    ) * 64;
+    const validityRadius = Math.max(nearestDistance * 0.5, epsilon * 32, hostFloor);
+    if (!cameraPoseWithinProbe(
+      request.camera,
+      current.camera,
+      sceneScale,
+      validityRadius,
+    )) {
       return;
     }
-    const cameraPosition = getCameraPose(current.camera).position;
-    const towardCamera = subtractVec3(cameraPosition, point);
-    const orientation = towardCamera[0] * pick.normal[0]
-      + towardCamera[1] * pick.normal[1]
-      + towardCamera[2] * pick.normal[2];
-    const normal = orientation >= 0
-      ? [...pick.normal] as [number, number, number]
-      : scaleVec3(pick.normal, -1);
-    latestSurfacePlane = { point, normal };
-    cameraController.setCenterSurfacePick({ ...pick, point, normal });
+
+    latestSurfaceProximity = {
+      geometrySignature: signature,
+      sampleCamera: { ...request.camera, pivot: [...request.camera.pivot] },
+      sampleSceneScale: sceneScale,
+      validityRadius,
+      nearestPlane: surfacePlaneFromPick(requestOrigin, probe.nearest),
+      centerPlane: surfacePlaneFromPick(requestOrigin, probe.center),
+    };
+    const centerDistance = currentProjectionDistanceHint(current.camera);
+    const centerPlane = latestSurfaceProximity.centerPlane;
+    cameraController.setCenterSurfacePick(
+      centerDistance === undefined || centerPlane === null
+        ? null
+        : {
+            distance: centerDistance,
+            point: [...centerPlane.point],
+            normal: [...centerPlane.normal],
+          },
+    );
+  } finally {
+    surfaceProbeInFlight = false;
   }
 }
 
 function currentSurfaceDistanceHint(camera: CameraState): number | undefined {
-  const plane = latestSurfacePlane;
-  if (plane === null) {
+  const proximity = latestSurfaceProximity;
+  if (
+    proximity === null
+    || proximity.nearestPlane === null
+    || !surfaceProximityIsFresh(camera, proximity)
+  ) {
     return undefined;
   }
-  const position = getCameraPose(camera).position;
+  const plane = proximity.nearestPlane;
+  const position = renderCameraOrigin(camera, store.state.scene, proximity.sampleSceneScale);
   const signedDistance =
     (position[0] - plane.point[0]) * plane.normal[0]
     + (position[1] - plane.point[1]) * plane.normal[1]
@@ -685,8 +747,113 @@ function currentSurfaceDistanceHint(camera: CameraState): number | undefined {
     : undefined;
 }
 
+function currentProjectionDistanceHint(camera: CameraState): number | undefined {
+  const proximity = latestSurfaceProximity;
+  if (
+    proximity === null
+    || proximity.centerPlane === null
+    || !surfaceProximityIsFresh(camera, proximity)
+  ) {
+    return undefined;
+  }
+  const plane = proximity.centerPlane;
+  const pose = getCameraPose(camera);
+  const position = renderCameraOrigin(camera, store.state.scene, proximity.sampleSceneScale);
+  const numerator = plane.normal[0] * (plane.point[0] - position[0])
+    + plane.normal[1] * (plane.point[1] - position[1])
+    + plane.normal[2] * (plane.point[2] - position[2]);
+  const denominator = plane.normal[0] * pose.forward[0]
+    + plane.normal[1] * pose.forward[1]
+    + plane.normal[2] * pose.forward[2];
+  if (!Number.isFinite(numerator) || !Number.isFinite(denominator) || Math.abs(denominator) < 1e-6) {
+    return undefined;
+  }
+  const distance = numerator / denominator;
+  return Number.isFinite(distance) && distance > 0 ? distance : undefined;
+}
+
+function surfacePlaneFromPick(
+  cameraOrigin: [number, number, number],
+  pick: Awaited<ReturnType<WebGPURenderer['probeVisibleSurfaces']>>['center'],
+): {
+  readonly point: [number, number, number];
+  readonly normal: [number, number, number];
+  readonly safetyDistance: number;
+} | null {
+  if (pick === null) {
+    return null;
+  }
+  const point = addVec3(cameraOrigin, scaleVec3(pick.rayDirection, pick.distance));
+  const towardCamera = subtractVec3(cameraOrigin, point);
+  const orientation = towardCamera[0] * pick.normal[0]
+    + towardCamera[1] * pick.normal[1]
+    + towardCamera[2] * pick.normal[2];
+  return {
+    point,
+    normal: orientation >= 0
+      ? [...pick.normal]
+      : scaleVec3(pick.normal, -1),
+    safetyDistance: pick.surfaceEpsilon,
+  };
+}
+
+function renderRequestCameraOrigin(request: RenderRequest): [number, number, number] {
+  const pose = request.viewBasis ?? getCameraPose(request.camera);
+  const scale = getCameraPose(request.camera).distance
+    * binaryScaleApproximate(request.scene.focusScale);
+  return [
+    request.camera.pivot[0] - pose.forward[0] * scale,
+    request.camera.pivot[1] - pose.forward[1] * scale,
+    request.camera.pivot[2] - pose.forward[2] * scale,
+  ];
+}
+
+function renderCameraOrigin(
+  camera: CameraState,
+  scene: ApplicationState['scene'],
+  knownSceneScale = binaryScaleApproximate(scene.focusScale),
+): [number, number, number] {
+  const pose = getCameraPose(camera);
+  const scale = pose.distance * knownSceneScale;
+  return [
+    camera.pivot[0] - pose.forward[0] * scale,
+    camera.pivot[1] - pose.forward[1] * scale,
+    camera.pivot[2] - pose.forward[2] * scale,
+  ];
+}
+
+function cameraPoseWithinProbe(
+  sampled: CameraState,
+  current: CameraState,
+  sceneScale: number,
+  validityRadius: number,
+): boolean {
+  const sampledPosition = renderCameraOrigin(sampled, store.state.scene, sceneScale);
+  const currentPosition = renderCameraOrigin(current, store.state.scene, sceneScale);
+  const translation = Math.hypot(...subtractVec3(currentPosition, sampledPosition));
+  const sampledForward = getCameraPose(sampled).forward;
+  const currentForward = getCameraPose(current).forward;
+  const alignment = sampledForward[0] * currentForward[0]
+    + sampledForward[1] * currentForward[1]
+    + sampledForward[2] * currentForward[2];
+  return translation <= validityRadius && alignment >= Math.cos(25 * Math.PI / 180);
+}
+
+function surfaceProximityIsFresh(
+  camera: CameraState,
+  proximity: NonNullable<typeof latestSurfaceProximity>,
+): boolean {
+  return cameraPoseWithinProbe(
+    proximity.sampleCamera,
+    camera,
+    proximity.sampleSceneScale,
+    proximity.validityRadius,
+  );
+}
+
 function precisionInwardMovementBlocked(): boolean {
-  return precisionFrontierState.phase === 'prompt'
+  return deepPrecisionLimitReached
+    || precisionFrontierState.phase === 'prompt'
     || precisionFrontierState.phase === 'building'
     || precisionFrontierState.phase === 'validating'
     || precisionFrontierState.phase === 'cancelled'
@@ -717,6 +884,20 @@ function updatePrecisionFrontier(
   lastPrecisionObservation = precisionObservationFor(result);
 
   if (
+    request.scene.kind === 'mandelbulb'
+    && deepResolutionLock !== null
+    && result.precisionTier === 'limit'
+  ) {
+    deepPrecisionLimitReached = true;
+    ui.setPrecisionFrontier({
+      phase: 'failed',
+      message: 'Verified Mandelbulb precision limit',
+      detail: 'Inward travel is held. Press G to return to the saved entry pose.',
+    });
+    return;
+  }
+
+  if (
     deepResolutionLock !== null
     && result.mode === 'converging'
     && (result.deepResolutionStatus === 'domain-exit'
@@ -736,6 +917,10 @@ function updatePrecisionFrontier(
       if (request.scene.kind === 'mandelbrot-landscape') {
         referenceAtlas = createReferenceAtlas();
       }
+      deepPrecisionEntry = null;
+      deepPrecisionLimitReached = false;
+    } else {
+      deepPrecisionLimitReached = true;
     }
     activePrecisionRenderer()?.invalidate();
   }
@@ -761,31 +946,53 @@ function renderPrecisionFrontierState(reason?: string): void {
     case 'prompt':
       ui.setPrecisionFrontier({
         phase: 'prompt',
-        message: 'Precision frontier · G resolve deeper',
+        message: store.state.scene.kind === 'mandelbulb'
+          ? 'Precision frontier · G enable deep precision'
+          : 'Precision frontier · G build reference perturbation',
         detail: 'Inward travel is held; lateral and outward movement remain available.',
       });
       return;
     case 'building':
       ui.setPrecisionFrontier({
         phase: 'building',
-        message: 'Building exact reference…',
-        detail: '12 binary stops · 64 guard bits · Esc cancels',
+        message: store.state.scene.kind === 'mandelbulb'
+          ? 'Enabling expanded Mandelbulb arithmetic…'
+          : 'Building exact reference orbit…',
+        detail: store.state.scene.kind === 'mandelbulb'
+          ? 'Double-single → triple-single by projected pixel footprint · Esc cancels'
+          : '12 binary stops · 64 guard bits · Esc cancels',
       });
       return;
     case 'validating':
       ui.setPrecisionFrontier({
         phase: 'validating',
-        message: 'Validating reference domain…',
-        detail: 'Checking packed orbit error, lineage, and iteration coverage.',
+        message: store.state.scene.kind === 'mandelbulb'
+          ? 'Validating GPU expansion arithmetic…'
+          : 'Validating reference domain…',
+        detail: store.state.scene.kind === 'mandelbulb'
+          ? 'The renderer will stop honestly if its self-test or error budget fails.'
+          : 'Checking packed orbit error, lineage, and iteration coverage.',
       });
       return;
     case 'committed':
+      if (deepResolutionLock === null) {
+        ui.setPrecisionFrontier({
+          phase: 'failed',
+          message: 'Deep domain boundary reached',
+          detail: 'Inward travel is held. Press G to return to the saved entry pose.',
+        });
+        return;
+      }
       ui.setPrecisionFrontier({
         phase: 'locked',
-        message: 'Exact reference locked',
-        detail: reason === 'motion-direct'
-          ? 'Navigation uses the direct local preview; settled frames use the exact lock.'
-          : 'Stationary deep rendering is authorized for the next 12 binary stops.',
+        message: store.state.scene.kind === 'mandelbulb'
+          ? 'Deep precision enabled'
+          : 'Reference perturbation enabled',
+        detail: store.state.scene.kind === 'mandelbulb'
+          ? 'Expanded arithmetic is active. Press G to return to the saved entry pose.'
+          : reason === 'motion-direct'
+            ? 'Navigation uses the direct preview; settled frames use the reference orbit.'
+            : 'Stationary reference rendering is authorized for the next 12 binary stops.',
       });
       return;
     case 'cancelled':
@@ -838,17 +1045,51 @@ function referenceValidationEvidence(orbit: MandelbrotReferenceOrbit): Reference
   };
 }
 
-async function resolvePrecisionFrontier(): Promise<void> {
+async function toggleDeepPrecision(): Promise<void> {
+  if (cameraGlobalActionsLocked()) {
+    return;
+  }
   const activeRenderer = activePrecisionRenderer();
   if (activeRenderer === null) {
     return;
   }
   if (precisionFrontierState.phase === 'building'
     || precisionFrontierState.phase === 'validating') {
+    precisionJobAbortController?.abort(
+      new DOMException('Deep precision was toggled off.', 'AbortError'),
+    );
     return;
   }
-  if (precisionFrontierState.phase === 'committed' && deepResolutionLock !== null) {
-    ui.announce('An exact reference is already locked for this domain.');
+  if (
+    precisionFrontierState.phase === 'committed'
+    && (deepResolutionLock !== null || deepPrecisionEntry !== null)
+  ) {
+    const entry = deepPrecisionEntry;
+    deepResolutionLock = null;
+    projectedExactViewScale = null;
+    referenceAtlas = createReferenceAtlas();
+    deepPrecisionLimitReached = false;
+    precisionFrontierState = transitionPrecisionFrontier(
+      precisionFrontierState,
+      { type: 'release-reference' },
+    );
+    if (entry !== null && store.state.scene.kind === entry.sceneKind) {
+      const restoredCamera: CameraState = {
+        ...entry.camera,
+        pivot: [...entry.camera.pivot],
+      };
+      cameraController.setState(restoredCamera);
+      store.patchScene({
+        explorerScale: { ...entry.explorerScale },
+        focusScale: { ...entry.focusScale },
+      });
+      store.setCamera(restoredCamera);
+    }
+    deepPrecisionEntry = null;
+    ui.setPrecisionFrontier({ phase: 'hidden' });
+    ui.announce('Deep precision disabled; restored the reliable entry pose.');
+    activeRenderer.invalidate();
+    markInteraction();
     return;
   }
   if (precisionFrontierState.phase === 'cancelled'
@@ -867,12 +1108,20 @@ async function resolvePrecisionFrontier(): Promise<void> {
   }
 
   const snapshot = store.state;
+  deepPrecisionEntry = {
+    sceneKind: snapshot.scene.kind,
+    camera: { ...snapshot.camera, pivot: [...snapshot.camera.pivot] },
+    explorerScale: { ...snapshot.scene.explorerScale },
+    focusScale: { ...snapshot.scene.focusScale },
+  };
+  deepPrecisionLimitReached = false;
   const request: RenderRequest = {
     camera: snapshot.camera,
     settings: snapshot.settings,
     scene: snapshot.scene,
     mode: 'converging',
     surfaceDistanceHint: currentSurfaceDistanceHint(snapshot.camera),
+    projectionDistanceHint: currentProjectionDistanceHint(snapshot.camera),
   };
   const domainId = `${snapshot.scene.kind}-reference-${precisionFrontierState.sequence + 1}`;
   const center = snapshot.scene.kind === 'mandelbrot-landscape'
@@ -889,7 +1138,7 @@ async function resolvePrecisionFrontier(): Promise<void> {
     parentDomainId: precisionFrontierState.activeDomainId,
     center,
     entryScale: deepResolutionCoordinateScale(request),
-    targetStops: 12,
+    targetStops: snapshot.scene.kind === 'mandelbulb' ? 40 : 12,
     guardBits: 64,
   });
   const jobId = `precision-job-${precisionFrontierState.sequence + 1}`;
@@ -951,9 +1200,10 @@ async function resolvePrecisionFrontier(): Promise<void> {
       precisionFrontierState = transitionPrecisionFrontier(precisionFrontierState, {
         type: 'build-succeeded',
         jobId,
-        candidateCacheKey: `double-single:${precisionRevision}:${domainId}`,
+        candidateCacheKey: `mandelbulb-expansion:${precisionRevision}:${domainId}`,
       });
       renderPrecisionFrontierState();
+      await activeRenderer.prepareDeepPathPipeline(controller.signal);
       nextLock = activeRenderer.createDeepResolutionLock(request, {
         revision: precisionRevision,
         domainId,
@@ -961,10 +1211,25 @@ async function resolvePrecisionFrontier(): Promise<void> {
       });
     }
 
-    const decision = activeRenderer.inspectDeepResolution({
-      ...request,
+    controller.signal.throwIfAborted();
+    const current = store.state;
+    if (
+      current.scene.kind !== snapshot.scene.kind
+      || JSON.stringify(current.scene.focusScale) !== JSON.stringify(snapshot.scene.focusScale)
+      || JSON.stringify(current.scene.landscape) !== JSON.stringify(snapshot.scene.landscape)
+    ) {
+      throw new DOMException('The scene changed while deep precision was prepared.', 'AbortError');
+    }
+    const currentRequest: RenderRequest = {
+      camera: current.camera,
+      settings: current.settings,
+      scene: current.scene,
+      mode: 'converging',
+      surfaceDistanceHint: currentSurfaceDistanceHint(current.camera),
+      projectionDistanceHint: currentProjectionDistanceHint(current.camera),
       deepResolutionLock: nextLock,
-    });
+    };
+    const decision = activeRenderer.inspectDeepResolution(currentRequest);
     if (!decision.enabled) {
       throw new Error(`Deep arithmetic could not be authorized: ${decision.reason}.`);
     }
@@ -979,11 +1244,14 @@ async function resolvePrecisionFrontier(): Promise<void> {
       atlasRevision,
     });
     renderPrecisionFrontierState('authorized');
-    ui.announce('Exact reference locked for the next 12 binary stops.');
+    ui.announce(snapshot.scene.kind === 'mandelbulb'
+      ? 'Deep Mandelbulb precision enabled. Press G again to return to the entry pose.'
+      : 'Reference perturbation enabled for the next 12 binary stops.');
     activeRenderer.invalidate();
     modeController.beginGeometryRefinement();
   } catch (error) {
     deepResolutionLock = null;
+    deepPrecisionEntry = null;
     const cancelled = controller.signal.aborted
       || (error instanceof Error && error.name === 'AbortError');
     if (precisionFrontierState.phase === 'building'
@@ -1006,6 +1274,15 @@ async function resolvePrecisionFrontier(): Promise<void> {
     }
     scheduleFrame();
   }
+}
+
+function cameraGlobalActionsLocked(): boolean {
+  return capturePaused
+    || cameraPathRecorder !== null
+    || animationAbortController !== null
+    || automaticTourPreparing
+    || automaticTourSession !== null
+    || activeFeatureSelectionCancel !== null;
 }
 
 function resolutionFor(mode = modeController.mode): RenderResolution {
@@ -1229,6 +1506,7 @@ async function saveCurrentImage(): Promise<void> {
           scene: snapshot.scene,
           mode: 'converging',
           surfaceDistanceHint: currentSurfaceDistanceHint(snapshot.camera),
+          projectionDistanceHint: currentProjectionDistanceHint(snapshot.camera),
           deepResolutionLock,
           ...(snapshot.scene.kind === 'mandelbrot-landscape'
             && projectedExactViewScale !== null
@@ -1636,8 +1914,7 @@ async function dollyToViewportSelection(
   // camera position; no focal-length zoom is involved.
   cameraController.setState(next);
   store.setCamera(next);
-  latestSurfacePlane = null;
-  lastPickedGeometrySignature = '';
+  invalidateSurfaceProximity();
   markInteraction();
 }
 
@@ -1941,10 +2218,10 @@ async function startAutomaticTour(
   const productionSnapshot = retrySnapshot ?? cloneAutomaticTourSnapshot(currentSnapshot);
   if (
     productionSnapshot.scene.kind === 'mandelbulb'
-    && request.finalDepthN > -MIN_LOG2_DISTANCE
+    && request.finalDepthN > -MANDELBULB_LEGACY_DEPTH_FLOOR.octave
   ) {
     throw new Error(
-      `The current 3D Mandelbulb estimator is exact only through 2^${MIN_LOG2_DISTANCE}. Choose a final N of ${-MIN_LOG2_DISTANCE} or less, or switch to Mandelbrot Landscape for deeper perturbation tours.`,
+      `The current 3D Mandelbulb estimator is exact only through 2^${MANDELBULB_LEGACY_DEPTH_FLOOR.octave}. Choose a final N of ${-MANDELBULB_LEGACY_DEPTH_FLOOR.octave} or less, or switch to Mandelbrot Landscape for deeper perturbation tours.`,
     );
   }
   const start = retryStart === null
@@ -2308,8 +2585,7 @@ function applyAutomaticTourRenderPatch(patch: ActiveCheckpointRenderPatch): void
   cameraController.setState(patch.camera);
   store.patchScene(patch.scene);
   store.setCamera(patch.camera);
-  latestSurfacePlane = null;
-  lastPickedGeometrySignature = '';
+  invalidateSurfaceProximity();
 }
 
 async function buildAutomaticTourCheckpoint(
@@ -2730,7 +3006,7 @@ async function renderAnimation(request: AnimationStudioRenderRequest): Promise<v
     if (activeRenderer === renderer && !disposed) {
       activeRenderer.resize(liveResolution.width, liveResolution.height);
       activeRenderer.invalidate();
-      lastPickedGeometrySignature = '';
+      invalidateSurfaceProximity();
     }
     modeController.beginGeometryRefinement();
     cameraController.setFrozen(previousFrozen);

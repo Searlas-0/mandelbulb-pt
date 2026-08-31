@@ -65,11 +65,13 @@ describe('render settings', () => {
 
   it('uses the diffuse view-light defaults', () => {
     expect(DEFAULT_SETTINGS).toMatchObject({
-      viewLightIntensity: 1.65,
+      viewLightIntensity: 1.35,
       creviceStrength: 0.14,
-      environmentIntensity: 0.42,
-      roughness: 0.72,
+      environmentIntensity: 0.75,
+      roughness: 0.76,
       specularF0: 0.04,
+      domeAngularRadius: 78,
+      exposure: 0.38,
       maxBounces: 5,
     });
   });

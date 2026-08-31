@@ -46,13 +46,13 @@ describe('render stage policy', () => {
       resetAccumulation: false,
     });
 
-    now = 1_499;
+    now = 1_649;
     expect(controller.update()).toMatchObject({
       stage: 'idle-confirming',
       changed: false,
     });
 
-    now = 1_500;
+    now = 1_650;
     const geometry = controller.update();
     expect(geometry).toEqual({
       mode: 'converging',
@@ -80,7 +80,7 @@ describe('render stage policy', () => {
     });
   });
 
-  it('extends the 500 ms confirmation window on repeated interaction', () => {
+  it('extends the 650 ms confirmation window on repeated interaction', () => {
     const controller = new RenderModeController({ initialStage: 'transport-refining' });
     controller.markInteraction(100);
     expect(controller.update(101).stage).toBe('idle-confirming');
@@ -91,8 +91,8 @@ describe('render stage policy', () => {
       modeChanged: false,
       resetAccumulation: false,
     });
-    expect(controller.update(699).stage).toBe('idle-confirming');
-    expect(controller.update(700)).toMatchObject({
+    expect(controller.update(849).stage).toBe('idle-confirming');
+    expect(controller.update(850)).toMatchObject({
       mode: 'converging',
       stage: 'geometry-refining',
       resetAccumulation: true,
@@ -106,7 +106,7 @@ describe('render stage policy', () => {
     expect(originalEpoch).toBe(1);
 
     controller.markInteraction(1_000);
-    const currentGeometry = controller.update(1_500);
+    const currentGeometry = controller.update(1_650);
     expect(currentGeometry.refinementEpoch).toBe(2);
     expect(controller.markGeometryRefined(originalEpoch)).toMatchObject({
       stage: 'geometry-refining',
@@ -181,7 +181,7 @@ describe('render stage policy', () => {
 
     expect(controller.stage).toBe('transport-refining');
     expect(controller.mode).toBe('converging');
-    expect(controller.settleDelayMs).toBe(500);
+    expect(controller.settleDelayMs).toBe(650);
   });
 
   it('settles a legacy initial flight mode on its first timed update', () => {

@@ -233,6 +233,7 @@ test('renders the exhibit, applies controls and presets, and exports a PNG', asy
   const overlay = page.locator('.render-overlay');
   await expect(overlay).toHaveAttribute('data-kind', 'hidden', { timeout: 60_000 });
   await expect(canvas).not.toHaveAttribute('aria-busy', 'true');
+  await expect(canvas).toHaveAttribute('data-deep-precision', 'true');
   await expect
     .poll(
       () =>
@@ -257,7 +258,7 @@ test('renders the exhibit, applies controls and presets, and exports a PNG', asy
     )
     .toBeGreaterThan(0);
   await expect(telemetry.locator('.telemetry__geometry')).toHaveText('Full detail');
-  await expect(telemetry.locator('.telemetry__precision')).toHaveText(/f32|Deep|limit/i);
+  await expect(telemetry.locator('.telemetry__precision')).toHaveText(/f32|single|perturbation|limit/i);
   await expect(telemetry.locator('.telemetry__samples')).not.toContainText('/');
 
   const freezeButton = page.locator('.topbar__freeze-camera');
@@ -396,7 +397,11 @@ test('keeps direct Mandelbrot landscape navigation and Render Lab responsive', a
   await canvas.dispatchEvent('wheel', { deltaY: -480, deltaMode: 0 });
   await expect(canvas).toHaveAttribute('data-mode', 'converging', { timeout: 60_000 });
   await expect(canvas).toHaveAttribute('data-geometry', 'full', { timeout: 60_000 });
-  await expect(canvas).toHaveAttribute('data-precision', /f32|deep|limit/, { timeout: 60_000 });
+  await expect(canvas).toHaveAttribute(
+    'data-precision',
+    /f32|double-single|triple-single|landscape-reference|limit/,
+    { timeout: 60_000 },
+  );
 
   await panelToggle.click();
   await page.getByRole('tab', { name: 'Render Lab', exact: true }).click();

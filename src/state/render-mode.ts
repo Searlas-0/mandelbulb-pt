@@ -1,7 +1,9 @@
 import { cloneSettings } from './settings';
 import type { RendererMode, RenderSettings, RenderStage } from './types';
 
-export const DEFAULT_SETTLE_DELAY_MS = 500;
+// Keep the cheap navigator active long enough that brief pauses while steering
+// do not enqueue the expensive settled renderer.
+export const DEFAULT_SETTLE_DELAY_MS = 650;
 export const FLIGHT_HIT_EPSILON = 0.003;
 export const RENDER_STAGE_ORDER: readonly RenderStage[] = [
   'navigating',

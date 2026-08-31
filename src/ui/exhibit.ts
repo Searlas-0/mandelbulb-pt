@@ -22,6 +22,7 @@ import type {
   PresetDefinition,
   PresetId,
   RenderSettings,
+  SceneKind,
   SceneState,
   Telemetry,
 } from '../state';
@@ -109,6 +110,10 @@ interface OverlayElements {
   detail: HTMLElement;
   progress: HTMLElement;
   action: HTMLButtonElement;
+}
+
+function precisionActionLabel(sceneKind: SceneKind): string {
+  return sceneKind === 'mandelbulb' ? 'Deep precision' : 'Reference perturbation';
 }
 
 function element<K extends keyof HTMLElementTagNameMap>(
@@ -326,7 +331,7 @@ function createCameraHelp(): HTMLDetailsElement {
   const details = element('details', 'camera-help') as HTMLDetailsElement;
   details.append(element('summary', 'camera-help__summary', 'Camera controls'));
   const list = element('dl', 'camera-help__grid');
-  const entries: readonly [string, string][] = [
+  const entries: readonly [string, string, boolean?][] = [
     ['Pointer lock', 'Click viewport'],
     ['Look', 'Mouse'],
     ['Dolly', 'Wheel · LT / RT'],
@@ -337,11 +342,15 @@ function createCameraHelp(): HTMLDetailsElement {
     ['Down / up', 'Q / E · LB / RB'],
     ['Freeze', 'F · gamepad A'],
     ['Reset view', 'R'],
-    ['Resolve deeper', 'G at frontier'],
+    ['Deep precision', 'Default G at frontier', true],
   ];
-  entries.forEach(([term, description]) => {
+  entries.forEach(([term, description, precisionAction]) => {
+    const termElement = element('dt', 'camera-help__term', term);
+    if (precisionAction) {
+      termElement.dataset.precisionActionLabel = 'true';
+    }
     list.append(
-      element('dt', 'camera-help__term', term),
+      termElement,
       element('dd', 'camera-help__description', description),
     );
   });
@@ -611,8 +620,12 @@ function precisionTierLabel(tier: Telemetry['precisionTier']): string {
   switch (tier) {
     case 'f32':
       return 'f32';
-    case 'deep':
-      return 'Deep (high / low)';
+    case 'double-single':
+      return 'Double-single';
+    case 'triple-single':
+      return 'Triple-single';
+    case 'landscape-reference':
+      return 'Reference perturbation';
     case 'limit':
       return 'Precision limit';
     case 'deep-unavailable':
@@ -722,7 +735,7 @@ export function createExhibitUI(options: CreateExhibitUIOptions): ExhibitUI {
   const eyebrow = element('p', 'topbar__eyebrow', 'WebGPU mathematical exhibit');
   const title = element('h1', 'topbar__title', 'Mandelbulb');
   title.id = 'exhibit-title';
-  const subtitle = element('p', 'topbar__subtitle', 'Iteration \u2192 distance fields \u2192 light');
+  const subtitle = element('p', 'topbar__subtitle', 'Iteration \u2192 distance estimates \u2192 light');
   titles.append(eyebrow, title, subtitle);
   identity.append(mark, titles);
 
@@ -959,6 +972,7 @@ export function createExhibitUI(options: CreateExhibitUIOptions): ExhibitUI {
   });
   const keyBindingGrid = element('div', 'key-bindings');
   keyBindingGrid.append(element('h3', 'key-bindings__heading', 'Key bindings'));
+  let precisionBindingLabel: HTMLElement | null = null;
   const bindingEntries: readonly [CameraBindingAction, string][] = [
     ['forward', 'Move forward'],
     ['backward', 'Move backward'],
@@ -968,11 +982,14 @@ export function createExhibitUI(options: CreateExhibitUIOptions): ExhibitUI {
     ['down', 'Move down'],
     ['freeze', 'Freeze camera'],
     ['reset', 'Reset view'],
-    ['resolvePrecision', 'Resolve deeper'],
+    ['toggleDeepPrecision', precisionActionLabel(initialState.scene.kind)],
   ];
   bindingEntries.forEach(([action, labelText]) => {
     const row = element('div', 'key-bindings__row');
     const label = element('span', 'key-bindings__label', labelText);
+    if (action === 'toggleDeepPrecision') {
+      precisionBindingLabel = label;
+    }
     const binding = button(
       'key-bindings__button',
       formatKeyCode(DEFAULT_CAMERA_KEY_BINDINGS[action]),
@@ -1164,6 +1181,9 @@ export function createExhibitUI(options: CreateExhibitUIOptions): ExhibitUI {
   telemetry.append(telemetryHeader, telemetryList);
 
   const cameraHelp = createCameraHelp();
+  const precisionHelpLabel = cameraHelp.querySelector<HTMLElement>(
+    '[data-precision-action-label="true"]',
+  );
   const compositionOverlay = element('div', 'composition-guide');
   compositionOverlay.dataset.guide = 'none';
   compositionOverlay.setAttribute('aria-hidden', 'true');
@@ -1246,6 +1266,13 @@ export function createExhibitUI(options: CreateExhibitUIOptions): ExhibitUI {
     });
 
     sceneKind.value = state.scene.kind;
+    const precisionLabel = precisionActionLabel(state.scene.kind);
+    if (precisionBindingLabel !== null) {
+      setText(precisionBindingLabel, precisionLabel);
+    }
+    if (precisionHelpLabel !== null) {
+      setText(precisionHelpLabel, precisionLabel);
+    }
     lightingMode.value = state.scene.lightingMode;
     labView.value = state.scene.labView;
     denoiser.checked = state.scene.denoiserEnabled;
@@ -1435,7 +1462,7 @@ export function createExhibitUI(options: CreateExhibitUIOptions): ExhibitUI {
       pane.inert = autoTourActive;
       pane.setAttribute('aria-disabled', String(autoTourActive));
     });
-    freezeCameraButton.disabled = autoTourActive || !callbacks.onToggleFreeze;
+    freezeCameraButton.disabled = recordingActive || autoTourActive || !callbacks.onToggleFreeze;
     saveButton.disabled = autoTourActive || !callbacks.onSaveImage;
     resetCameraButton.disabled = recordingActive || autoTourActive || !callbacks.onResetCamera;
     presetButtons.forEach((presetButton) => {

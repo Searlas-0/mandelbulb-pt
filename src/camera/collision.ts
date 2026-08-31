@@ -47,6 +47,24 @@ export interface ProximitySpeedOptions {
   readonly minimumSpeedScale?: number;
 }
 
+export interface SurfacePlane {
+  readonly point: Vec3;
+  readonly normal: Vec3;
+}
+
+export interface SurfacePlaneConstraintOptions {
+  /** Time required to close the remaining plane clearance at the speed limit. */
+  readonly approachTimeSeconds?: number;
+  /** Conservative stand-off reserved for the renderer's accepted hit epsilon. */
+  readonly safetyDistance?: number;
+}
+
+/**
+ * The active explorer intentionally takes 0.85 seconds to close the remaining
+ * local plane clearance. This makes speed linear in visible feature scale.
+ */
+export const SURFACE_APPROACH_TIME_SECONDS = 0.85;
+
 const COLLISION_EPSILON = 1e-12;
 
 /** Keeps the collision body proportional to the exact explorer scale. */
@@ -103,6 +121,61 @@ export function projectDisplacementOntoSurface(
   return intoSurface < 0
     ? subtractVec3(displacement, scaleVec3(normal, intoSurface))
     : [...displacement];
+}
+
+/**
+ * Applies the live point-camera proximity law and an analytic swept-plane
+ * backstop. The speed cap is
+ *
+ *   |v| <= d_safe / approachTimeSeconds,
+ *
+ * so it reaches zero continuously at contact. The final component clamp is
+ * deliberately independent of that slowdown and prevents a large or delayed
+ * input sample from crossing the sampled plane.
+ */
+export function constrainDisplacementToSurfacePlane(
+  start: Vec3,
+  requestedDisplacement: Vec3,
+  plane: SurfacePlane,
+  deltaSeconds: number,
+  options: SurfacePlaneConstraintOptions = {},
+): Vec3 {
+  const normal = normalizeVec3(plane.normal, [0, 0, 1]);
+  const signedDistance = dotVec3(subtractVec3(start, plane.point), normal);
+  const safetyDistance = Math.max(0, finite(options.safetyDistance, 0));
+  const safeDistance = Math.max(0, finite(signedDistance, 0) - safetyDistance);
+  const duration = Math.max(0, finite(deltaSeconds, 0));
+  const approachTime = positiveFinite(
+    options.approachTimeSeconds ?? SURFACE_APPROACH_TIME_SECONDS,
+    'Surface approach time',
+  );
+  const allowedDistance = safeDistance * duration / approachTime;
+  const normalDistance = dotVec3(requestedDisplacement, normal);
+  const outward = normalDistance > 0
+    ? scaleVec3(normal, normalDistance)
+    : [0, 0, 0] as Vec3;
+  const nonOutward = subtractVec3(requestedDisplacement, outward);
+  const nonOutwardDistance = lengthVec3(nonOutward);
+  const speedScale = nonOutwardDistance <= COLLISION_EPSILON
+    ? 1
+    : clamp(allowedDistance / nonOutwardDistance, 0, 1);
+  // Lateral and inward motion share the feature-relative speed cap. A purely
+  // outward component remains available at contact so the camera can recover.
+  let constrained = addVec3(outward, scaleVec3(nonOutward, speedScale));
+
+  const inwardDistance = dotVec3(constrained, normal);
+  if (inwardDistance < 0) {
+    // Retain a tiny positive clearance so floating-point roundoff cannot put
+    // the next sample on the opposite side of the contact plane.
+    const maximumInwardDistance = -safeDistance * (1 - 1e-9);
+    if (inwardDistance < maximumInwardDistance) {
+      constrained = addVec3(
+        constrained,
+        scaleVec3(normal, maximumInwardDistance - inwardDistance),
+      );
+    }
+  }
+  return constrained;
 }
 
 /**

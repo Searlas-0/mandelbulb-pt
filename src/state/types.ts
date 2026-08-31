@@ -138,7 +138,13 @@ export interface Telemetry {
   renderScale: number;
   minimumSamples: number;
   geometryStatus: 'preview' | 'building' | 'full';
-  precisionTier: 'f32' | 'deep' | 'limit' | 'deep-unavailable';
+  precisionTier:
+    | 'f32'
+    | 'double-single'
+    | 'triple-single'
+    | 'landscape-reference'
+    | 'limit'
+    | 'deep-unavailable';
   effectiveEpsilon: number;
   pixelWorldSize: number;
   magnification: number;

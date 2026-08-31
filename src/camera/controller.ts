@@ -5,6 +5,7 @@ import {
   centerRayPoint,
   cloneCamera,
   DEFAULT_WHEEL_PIXELS_PER_OCTAVE,
+  getCameraPose,
   lookCamera,
   orbitCamera,
   panCamera,
@@ -34,6 +35,8 @@ export type CameraChangeKind =
 
 export type CameraControlProfile = 'explorer' | 'cinematic-recording';
 
+export type CameraGlobalAction = 'freeze' | 'reset' | 'toggleDeepPrecision';
+
 export type CameraBindingAction =
   | 'forward'
   | 'backward'
@@ -43,7 +46,7 @@ export type CameraBindingAction =
   | 'down'
   | 'freeze'
   | 'reset'
-  | 'resolvePrecision';
+  | 'toggleDeepPrecision';
 
 export type CameraKeyBindings = Readonly<Record<CameraBindingAction, string>>;
 
@@ -56,7 +59,7 @@ export const DEFAULT_CAMERA_KEY_BINDINGS: CameraKeyBindings = {
   down: 'KeyQ',
   freeze: 'KeyF',
   reset: 'KeyR',
-  resolvePrecision: 'KeyG',
+  toggleDeepPrecision: 'KeyG',
 };
 
 export interface GamepadButtonLike {
@@ -87,7 +90,9 @@ export interface CameraControllerOptions extends LogDollyBounds {
   onInteraction?: () => void;
   onFreezeChange?: (frozen: boolean) => void;
   onPointerLockChange?: (locked: boolean) => void;
-  onResolvePrecision?: () => void;
+  onToggleDeepPrecision?: () => void;
+  /** Application-level production/capture guard for global keyboard/gamepad actions. */
+  canUseGlobalAction?: (action: CameraGlobalAction) => boolean;
   /**
    * When supplied, scale gestures are delegated to the V2 scene/explorer
    * state and legacy orbit dolly is bypassed.
@@ -291,7 +296,8 @@ export class CameraController {
   private readonly onInteraction: () => void;
   private readonly onFreezeChange: (frozen: boolean) => void;
   private readonly onPointerLockChange: (locked: boolean) => void;
-  private readonly onResolvePrecision: () => void;
+  private readonly onToggleDeepPrecision: () => void;
+  private readonly canUseGlobalAction: (action: CameraGlobalAction) => boolean;
   private readonly onScaleGesture: ((gesture: CameraScaleGesture) => void) | null;
   private readonly constrainMovement: CameraControllerOptions['constrainMovement'];
   private readonly orbitDegreesPerPixel: number;
@@ -341,7 +347,8 @@ export class CameraController {
     this.onInteraction = options.onInteraction ?? (() => undefined);
     this.onFreezeChange = options.onFreezeChange ?? (() => undefined);
     this.onPointerLockChange = options.onPointerLockChange ?? (() => undefined);
-    this.onResolvePrecision = options.onResolvePrecision ?? (() => undefined);
+    this.onToggleDeepPrecision = options.onToggleDeepPrecision ?? (() => undefined);
+    this.canUseGlobalAction = options.canUseGlobalAction ?? (() => true);
     this.onScaleGesture = options.onScaleGesture ?? null;
     this.constrainMovement = options.constrainMovement;
     this.wheelScaleBehavior = options.wheelScaleBehavior ?? 'shrink-explorer';
@@ -411,6 +418,10 @@ export class CameraController {
       && Math.abs(this.cinematicPendingPitch) < 0.01
       && Math.abs(this.cinematicPendingScale) < 0.001
     );
+  }
+
+  get cinematicSpeedMultiplier(): number {
+    return this.cinematicMasterSpeed;
   }
 
   setControlProfile(profile: CameraControlProfile): void {
@@ -563,6 +574,8 @@ export class CameraController {
 
   reset(): void {
     this.clearTransientInput();
+    this.resetCinematicMotion();
+    this.cinematicMasterSpeed = 1;
     this.camera = cloneCamera(this.resetCamera);
     this.emitChange('reset');
   }
@@ -583,7 +596,7 @@ export class CameraController {
       rawGamepadInput.freezePressed && !this.gamepadFreezeButtonDown;
     this.gamepadFreezeButtonDown = rawGamepadInput.freezePressed;
 
-    if (freezeRisingEdge) {
+    if (freezeRisingEdge && this.canUseGlobalAction('freeze')) {
       this.setFrozen(!this.frozen);
     }
     if (this.frozen) {
@@ -870,7 +883,7 @@ export class CameraController {
     }
 
     const requested = translateCameraAlongView(camera, distance);
-    return this.constrainMovement?.(
+    const constrained = this.constrainMovement?.(
       camera,
       requested,
       {
@@ -879,6 +892,21 @@ export class CameraController {
         speedMultiplier: 1,
       },
     ) ?? requested;
+    if (pick !== null && Number.isFinite(pick.distance)) {
+      const before = getCameraPose(camera).position;
+      const after = getCameraPose(constrained).position;
+      const forward = getCameraPose(camera).forward;
+      const traveled = (after[0] - before[0]) * forward[0]
+        + (after[1] - before[1]) * forward[1]
+        + (after[2] - before[2]) * forward[2];
+      this.pendingCenterPick = {
+        ...pick,
+        distance: Math.max(0, pick.distance - traveled),
+        point: pick.point === undefined ? undefined : [...pick.point],
+        normal: pick.normal === undefined ? undefined : [...pick.normal],
+      };
+    }
+    return constrained;
   }
 
   private readonly handlePointerDown = (event: PointerEvent): void => {
@@ -1074,7 +1102,6 @@ export class CameraController {
     }
 
     next = this.applyPhysicalDolly(next, deltaLog2, 1 / 60);
-    this.pendingCenterPick = null;
 
     if (!cameraStatesEqual(next, this.camera)) {
       this.camera = next;
@@ -1093,14 +1120,27 @@ export class CameraController {
       return;
     }
 
-    if (event.code === this.keyBindings.resolvePrecision && !event.repeat) {
-      this.onResolvePrecision();
+    if (event.code === this.keyBindings.toggleDeepPrecision && !event.repeat) {
+      if (this.canUseGlobalAction('toggleDeepPrecision')) {
+        this.onToggleDeepPrecision();
+      }
       event.preventDefault();
       return;
     }
 
     if (event.code === this.keyBindings.freeze && !event.repeat) {
-      this.setFrozen(!this.frozen);
+      if (this.canUseGlobalAction('freeze')) {
+        this.setFrozen(!this.frozen);
+      }
+      event.preventDefault();
+      return;
+    }
+
+    if (event.code === this.keyBindings.reset && !event.repeat) {
+      if (this.canUseGlobalAction('reset')) {
+        this.onInteraction();
+        this.reset();
+      }
       event.preventDefault();
       return;
     }
@@ -1110,13 +1150,6 @@ export class CameraController {
     }
 
     if (this.controlProfile === 'cinematic-recording' && !this.cinematicAcceptingInput) {
-      event.preventDefault();
-      return;
-    }
-
-    if (event.code === this.keyBindings.reset && !event.repeat) {
-      this.onInteraction();
-      this.reset();
       event.preventDefault();
       return;
     }

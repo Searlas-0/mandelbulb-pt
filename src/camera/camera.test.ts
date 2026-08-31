@@ -153,6 +153,19 @@ describe('canonical Z-up camera math', () => {
     expect(wheelDeltaToLog2Delta(3, 1)).toBeCloseTo(0.1);
   });
 
+  it('stores camera distances below the old 2^-40 clamp', () => {
+    const deep = createOrbitCamera({
+      yawDegrees: 0,
+      pitchDegrees: 0,
+      log2Distance: -56,
+    });
+    const bounded = applyLogDolly(deep, -100);
+
+    expect(deep.log2Distance).toBe(-56);
+    expect(bounded.log2Distance).toBe(-64);
+    expect(getCameraPose(deep).distance).toBe(2 ** -56);
+  });
+
   it('anchors an inward dolly to a center-ray surface without a pose jump', () => {
     const initial = createOrbitCamera({
       yawDegrees: 30,
@@ -260,7 +273,7 @@ describe('keyboard and gamepad policy', () => {
 });
 
 describe('CameraController interaction policy', () => {
-  it('locks on primary click and toggles freeze through F and gamepad A edges', () => {
+  it('locks on primary click, toggles freeze, and obeys application global-action locks', () => {
     const fakeDocument = Object.assign(new FakeEventTarget(), {
       pointerLockElement: null as unknown,
       exitPointerLock: vi.fn(),
@@ -280,10 +293,15 @@ describe('CameraController interaction policy', () => {
     const buttons = Array.from({ length: 11 }, () => ({ value: 0, pressed: false }));
     const gamepad = { axes: [0, 0, 0, 0], buttons };
     const freezeChanges = vi.fn();
+    const cameraChanges = vi.fn();
+    const toggleDeepPrecision = vi.fn();
+    let globalActionsEnabled = true;
     const controller = new CameraController(element as unknown as HTMLElement, {
       initialState: createOrbitCamera({ yawDegrees: 0, pitchDegrees: 0, distance: 4 }),
-      onChange: vi.fn(),
+      onChange: cameraChanges,
       onFreezeChange: freezeChanges,
+      onToggleDeepPrecision: toggleDeepPrecision,
+      canUseGlobalAction: () => globalActionsEnabled,
       getGamepads: () => [gamepad],
     });
     const preventDefault = vi.fn();
@@ -322,6 +340,28 @@ describe('CameraController interaction policy', () => {
       true,
       false,
     ]);
+
+    buttons[0] = { value: 0, pressed: false };
+    controller.update(1 / 60);
+    controller.setState(translateCameraAlongView(controller.state, 1));
+    const lockedState = controller.state;
+    globalActionsEnabled = false;
+    for (const code of ['KeyF', 'KeyR', 'KeyG']) {
+      fakeWindow.dispatch('keydown', {
+        code,
+        repeat: false,
+        target: { tagName: 'CANVAS' },
+        preventDefault: vi.fn(),
+      });
+    }
+    buttons[0] = { value: 1, pressed: true };
+    controller.update(1 / 60);
+
+    expect(controller.isFrozen).toBe(false);
+    expect(controller.state).toEqual(lockedState);
+    expect(freezeChanges).toHaveBeenCalledTimes(4);
+    expect(toggleDeepPrecision).not.toHaveBeenCalled();
+    expect(cameraChanges).not.toHaveBeenCalled();
 
     controller.dispose();
   });
@@ -411,6 +451,18 @@ describe('CameraController interaction policy', () => {
     expect(controller.state.pivot[0]).toBeCloseTo(-0.11);
     expect(changes).toHaveBeenLastCalledWith(controller.state, 'dolly');
 
+    controller.setCenterSurfacePick({ distance: 0.2, point: [-0.31, 0, 0] });
+    const beforeBurst = controller.state.pivot[0];
+    for (let index = 0; index < 12; index += 1) {
+      element.dispatch('wheel', {
+        deltaY: -4_800,
+        deltaMode: 0,
+        shiftKey: false,
+        preventDefault: vi.fn(),
+      });
+    }
+    expect(Math.abs(controller.state.pivot[0] - beforeBurst)).toBeLessThan(0.2);
+
     const beforeSpeed = controller.state.movementRate;
     element.dispatch('wheel', {
       deltaY: -480,
@@ -459,6 +511,70 @@ describe('CameraController interaction policy', () => {
       controller.update(1 / 120);
     }
     expect(controller.isCinematicSettled).toBe(true);
+    controller.dispose();
+  });
+
+  it('reset clears movement speed and cinematic momentum while retaining sensitivities and bindings', () => {
+    const fakeDocument = Object.assign(new FakeEventTarget(), {
+      pointerLockElement: null as unknown,
+      exitPointerLock: vi.fn(),
+    });
+    const fakeWindow = new FakeEventTarget();
+    const element = Object.assign(new FakeEventTarget(), {
+      clientHeight: 800,
+      requestPointerLock: vi.fn(),
+      setPointerCapture: vi.fn(),
+      hasPointerCapture: vi.fn(() => false),
+      releasePointerCapture: vi.fn(),
+    });
+    fakeDocument.pointerLockElement = element;
+    vi.stubGlobal('document', fakeDocument);
+    vi.stubGlobal('window', fakeWindow);
+
+    const resetState = createOrbitCamera({ yawDegrees: 0, pitchDegrees: 0, distance: 4 });
+    const initialState = translateCameraAlongView(resetState, 1);
+    const controller = new CameraController(element as unknown as HTMLElement, {
+      initialState,
+      resetState,
+      onChange: vi.fn(),
+      enableGamepad: false,
+    });
+    controller.setMovementRate(1.25);
+    controller.setCinematicMasterSpeed(1.8);
+    controller.setLookSensitivity(0.31);
+    controller.setKeyBinding('forward', 'KeyI');
+    controller.setControlProfile('cinematic-recording');
+    fakeDocument.dispatch('mousemove', { movementX: 100, movementY: 0 });
+    controller.update(1 / 60);
+    expect(controller.isCinematicSettled).toBe(false);
+
+    controller.setFrozen(true);
+    fakeWindow.dispatch('keydown', {
+      code: 'KeyR',
+      repeat: false,
+      target: { tagName: 'CANVAS' },
+      preventDefault: vi.fn(),
+    });
+    const reset = controller.state;
+    expect(reset).toEqual(resetState);
+    expect(controller.cinematicSpeedMultiplier).toBe(1);
+    expect(controller.isCinematicSettled).toBe(true);
+    controller.update(0.1);
+    expect(controller.state).toEqual(reset);
+
+    controller.setFrozen(false);
+    controller.setControlProfile('explorer');
+    fakeDocument.dispatch('mousemove', { movementX: 1, movementY: 0 });
+    expect(controller.state.yawDegrees).toBeCloseTo(-0.31);
+    fakeWindow.dispatch('keydown', {
+      code: 'KeyI',
+      repeat: false,
+      target: { tagName: 'CANVAS' },
+      preventDefault: vi.fn(),
+    });
+    const beforeMove = controller.state.pivot;
+    controller.update(0.1);
+    expect(controller.state.pivot).not.toEqual(beforeMove);
     controller.dispose();
   });
 });

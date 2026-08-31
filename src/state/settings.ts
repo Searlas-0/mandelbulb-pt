@@ -43,18 +43,18 @@ export const DEFAULT_SETTINGS: RenderSettings = {
   marchSafety: 0.8,
   maxSteps: 192,
   maxBounces: 5,
-  viewLightIntensity: 1.65,
+  viewLightIntensity: 1.35,
   creviceStrength: 0.14,
-  environmentIntensity: 0.42,
-  roughness: 0.72,
+  environmentIntensity: 0.75,
+  roughness: 0.76,
   specularF0: 0.04,
-  domeAngularRadius: 72,
+  domeAngularRadius: 78,
   denoiseStrength: 0.62,
   aperture: 0,
   palette: ['#171a1b', '#806244', '#d4a35d'],
   palettePhase: 0.22,
   fovDegrees: 42,
-  exposure: 0.4,
+  exposure: 0.38,
 };
 
 const NUMERIC_SETTING_KEYS = Object.keys(SETTING_LIMITS) as NumericSettingKey[];
