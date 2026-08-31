@@ -347,7 +347,7 @@ export class FixedPointReferenceOrbitProvider implements CachedReferenceOrbitPro
     }
     this.#cacheMisses += 1;
 
-    const built = this.#buildOrbit(resolved);
+    const built = await this.#buildOrbit(resolved);
     this.#cache.set(resolved.cacheKey, built);
     while (this.#cache.size > this.#maximumCacheEntries) {
       const oldest = this.#cache.keys().next().value as string | undefined;
@@ -419,7 +419,7 @@ export class FixedPointReferenceOrbitProvider implements CachedReferenceOrbitPro
     return null;
   }
 
-  #buildOrbit(request: ResolvedReferenceOrbitRequest): CachedReferenceOrbit {
+  async #buildOrbit(request: ResolvedReferenceOrbitRequest): Promise<CachedReferenceOrbit> {
     const fixedCenter = centerToFixed(request.center, request.precisionBits);
     const one = 1n << BigInt(request.precisionBits);
     const radius = dyadicToFixed(
@@ -439,8 +439,12 @@ export class FixedPointReferenceOrbitProvider implements CachedReferenceOrbitPro
     let termination: ReferenceOrbitTermination = 'iteration-limit';
 
     for (let iteration = 1; iteration <= request.maxIterations; iteration += 1) {
-      if ((iteration & 63) === 1) {
+      if ((iteration & 31) === 1) {
         assertNotAborted(request.signal);
+        if (iteration > 1) {
+          await yieldToEventLoop();
+          assertNotAborted(request.signal);
+        }
       }
       derivative = fixedDerivativeStep(z, derivative, request.precisionBits, one);
       z = fixedComplexStep(z, fixedCenter.value, request.precisionBits);
@@ -506,4 +510,8 @@ export class FixedPointReferenceOrbitProvider implements CachedReferenceOrbitPro
     };
     return { orbit, metadata };
   }
+}
+
+function yieldToEventLoop(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0));
 }

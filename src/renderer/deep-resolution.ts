@@ -13,10 +13,11 @@ import {
   type BinaryScale,
   type DyadicJSON,
 } from '../fractal/scale';
+import { getCameraPose } from '../camera/math';
 import { binaryScaleLog2 as stateScaleLog2 } from '../state/scene';
 import type { RenderRequest } from './types';
 
-export const DEFAULT_DEEP_RESOLUTION_STOPS = 12;
+export const DEFAULT_DEEP_RESOLUTION_STOPS = 32;
 
 interface DeepResolutionLockBase {
   readonly kind: 'deep-resolution-lock';
@@ -29,8 +30,8 @@ interface DeepResolutionLockBase {
   readonly targetStops: number;
 }
 
-export interface DoubleSingleResolutionLock extends DeepResolutionLockBase {
-  readonly method: 'double-single';
+export interface MandelbulbExpansionResolutionLock extends DeepResolutionLockBase {
+  readonly method: 'mandelbulb-expansion';
   readonly sceneKind: 'mandelbulb';
 }
 
@@ -42,11 +43,11 @@ export interface MandelbrotReferenceResolutionLock extends DeepResolutionLockBas
 }
 
 export type DeepResolutionLockToken =
-  | DoubleSingleResolutionLock
+  | MandelbulbExpansionResolutionLock
   | MandelbrotReferenceResolutionLock;
 
 export interface CreateDeepResolutionLockOptions {
-  /** Required for Mandelbulb double-single locks. */
+  /** Required for Mandelbulb expansion-precision locks. */
   readonly revision?: number;
   /** Optional stable id for a Mandelbulb arithmetic domain. */
   readonly domainId?: string;
@@ -130,16 +131,12 @@ function sameLandscapeCenter(
 
 /** Scale on which the current implicit-coordinate arithmetic operates. */
 export function deepResolutionCoordinateScale(request: RenderRequest): BinaryScale {
-  const surfaceDistance = request.surfaceDistanceHint;
   const requestedCameraLog2 = request.exactViewScale === undefined
     ? request.camera.log2Distance
     : binaryScaleLog2(request.exactViewScale);
-  const cameraLog2 = surfaceDistance !== undefined
-    && Number.isFinite(surfaceDistance)
-    && surfaceDistance > 0
-    ? Math.min(requestedCameraLog2, Math.log2(surfaceDistance))
-    : requestedCameraLog2;
-  const commonLog2 = cameraLog2 + stateScaleLog2(request.scene.focusScale);
+  // A DE clearance is a navigation/LOD input. It cannot change the arithmetic
+  // coordinate scale or manufacture a deeper precision domain.
+  const commonLog2 = requestedCameraLog2 + stateScaleLog2(request.scene.focusScale);
   const coordinateLog2 = request.scene.kind === 'mandelbrot-landscape'
     ? commonLog2 + stateScaleLog2(request.scene.landscape.coordinateScale)
     : commonLog2;
@@ -221,6 +218,9 @@ export function createDeepResolutionLockToken(
     if (!domainCheck.usable) {
       throw new RangeError(`The request is outside reference domain: ${domainCheck.reason}.`);
     }
+    if (landscapeViewportRadiusAtEntryScale(request, domain) > domain.spatialRadiusAtEntryScale) {
+      throw new RangeError('The visible camera chart is outside the reference spatial domain.');
+    }
     return Object.freeze({
       kind: 'deep-resolution-lock',
       tokenId: `perturbation:${atlas.revision}:${domain.id}:${domain.orbit.cacheKey}`,
@@ -247,11 +247,11 @@ export function createDeepResolutionLockToken(
   );
   return Object.freeze({
     kind: 'deep-resolution-lock',
-    tokenId: `double-single:${revision}:${domainId}`,
+    tokenId: `mandelbulb-expansion:${revision}:${domainId}`,
     revision,
     domainId,
     sceneKind: 'mandelbulb',
-    method: 'double-single',
+    method: 'mandelbulb-expansion',
     entryScale,
     targetScale: freezeScale(shiftBinaryScale(entryScale, -targetStops)),
     targetStops,
@@ -267,7 +267,7 @@ export function resolveDeepResolution(
   if (token === null) {
     return directDecision('unlocked', null);
   }
-  if (request.mode === 'flight') {
+  if (request.mode === 'flight' && token.method === 'mandelbrot-perturbation') {
     return directDecision('motion-direct', token);
   }
   if (!options.deepPrecisionAvailable) {
@@ -310,6 +310,12 @@ export function resolveDeepResolution(
         token,
       );
     }
+    if (
+      landscapeViewportRadiusAtEntryScale(request, token.domain)
+      > token.domain.spatialRadiusAtEntryScale
+    ) {
+      return rejectedDecision('domain-exit', 'spatial-domain-exit', token);
+    }
   }
 
   return Object.freeze({
@@ -319,6 +325,50 @@ export function resolveDeepResolution(
     method: token.method,
     token,
   });
+}
+
+function landscapeViewportRadiusAtEntryScale(
+  request: RenderRequest,
+  domain: ReferenceDomainMetadata,
+): number {
+  const pose = getCameraPose(request.camera);
+  const basis = request.viewBasis ?? pose;
+  const focusScaleLog2 = stateScaleLog2(request.scene.focusScale);
+  // The legacy camera is a bounded, checkpoint-local chart during exact
+  // playback. Its pivot and focusWorld therefore share the shader's local
+  // world units even when exactViewScale is hundreds of binary stops deeper.
+  const localWorldScale = 2 ** Math.max(
+    -1_074,
+    Math.min(1_023, request.camera.log2Distance + focusScaleLog2),
+  );
+  const coordinateRatio = 2 ** (
+    binaryScaleLog2(deepResolutionCoordinateScale(request))
+    - binaryScaleLog2(domain.entryScale)
+  );
+  if (
+    !(localWorldScale > 0)
+    || !Number.isFinite(localWorldScale)
+    || !(coordinateRatio > 0)
+    || !Number.isFinite(coordinateRatio)
+  ) {
+    return Number.POSITIVE_INFINITY;
+  }
+  const cameraX = request.camera.pivot[0] - basis.forward[0] * localWorldScale;
+  const cameraY = request.camera.pivot[1] - basis.forward[1] * localWorldScale;
+  // This is the host equivalent of landscape_chart_point followed by
+  // delta_c / domain.entryScale in the shader. Keeping the two factors
+  // separate avoids ever converting an exact deep scale into local position
+  // units or vice versa.
+  const offsetX = (cameraX - request.scene.landscape.focusWorld[0])
+    / localWorldScale * coordinateRatio;
+  const offsetY = (cameraY - request.scene.landscape.focusWorld[1])
+    / localWorldScale * coordinateRatio;
+  const fov = Math.min(100, Math.max(15, request.settings.fovDegrees)) * Math.PI / 180;
+  // No render dimensions cross this authorization boundary, so use the
+  // widest supported exhibit aspect as a conservative primary-frustum bound.
+  const frustumRadius = coordinateRatio * Math.tan(fov / 2)
+    * Math.hypot(1, 16 / 9);
+  return Math.hypot(offsetX, offsetY) + frustumRadius;
 }
 
 export function deepResolutionLockSignature(

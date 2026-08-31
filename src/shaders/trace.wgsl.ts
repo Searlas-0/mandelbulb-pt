@@ -1,16 +1,18 @@
 export const TRACE_SHADER = /* wgsl */ `
 const TWO_PI: f32 = 6.283185307179586;
 const MAX_FRACTAL_ITERATIONS: u32 = 256u;
-const MAX_PRIMARY_STEPS: u32 = 512u;
+const MAX_PRIMARY_STEPS: u32 = 768u;
 const MAX_SECONDARY_STEPS: u32 = 192u;
 const MAX_PATH_BOUNCES: u32 = 8u;
 const MAX_OFFLINE_BATCH: u32 = 4u;
+override ENABLE_TRIPLE_SINGLE: bool = true;
 
 struct TraceUniforms {
   // xy: allocated tile size, z: sample index low word, w: 2x2 phase
   local_resolution_sample_phase: vec4u,
   // xy: full-frame resolution, zw: tile origin
   full_resolution_tile_origin: vec4u,
+  // xyz: camera-origin expansion head/middle; w: local-to-world scale/FOV
   camera_pivot_hi_scale: vec4f,
   camera_pivot_lo_fov: vec4f,
   camera_forward_precision: vec4f,
@@ -23,7 +25,7 @@ struct TraceUniforms {
   palette_c_bound: vec4f,
   // x: DE iterations, y: march steps, z: path bounces, w: flight flag
   limits: vec4u,
-  // x: seed, y: sample high word, z: offline batch, w: authorized double-single flag
+  // x: seed, y: sample high word, z: offline batch, w: bulb precision (0/1/2)
   random: vec4u,
   // x: GGX roughness, y: dielectric F0, z: dome angular radius, w: denoise
   material: vec4f,
@@ -39,6 +41,8 @@ struct TraceUniforms {
   // x: deep coordinate mantissa, y: deep coordinate octave,
   // z: uploaded reference samples, w: perturbation enabled
   deep_landscape: vec4f,
+  // xyz: third camera-origin expansion component; w reserved
+  camera_pivot_tail: vec4f,
 };
 
 struct DistanceResult {
@@ -58,6 +62,12 @@ struct RayHit {
   classification: f32,
   steps: f32,
   hit: bool,
+};
+
+struct RayInterval {
+  near: f32,
+  far: f32,
+  intersects: bool,
 };
 
 struct Basis {
@@ -102,6 +112,23 @@ struct DS3 {
   x: DS,
   y: DS,
   z: DS,
+};
+
+struct TS {
+  hi: f32,
+  mid: f32,
+  lo: f32,
+};
+
+struct TS3 {
+  x: TS,
+  y: TS,
+  z: TS,
+};
+
+struct TSComplex {
+  real: TS,
+  imaginary: TS,
 };
 
 /** Complex number represented as value times two to the exponent. */
@@ -172,7 +199,7 @@ fn ds_scale(value: DS, scale: f32) -> DS {
 }
 
 fn ds_reciprocal(value: DS) -> DS {
-  let estimate = 1.0 / value.hi;
+  let estimate = 1.0 / ds_value(value);
   let residual = ds_subtract(ds_from(1.0), ds_multiply(value, ds_from(estimate)));
   return ds_add(ds_from(estimate), ds_scale(residual, estimate));
 }
@@ -190,6 +217,23 @@ fn ds_sqrt(value: DS) -> DS {
   return ds_add(ds_from(estimate), ds_scale(residual, 0.5 / estimate));
 }
 
+fn ds_power(value: DS, power: u32) -> DS {
+  var result = ds_from(1.0);
+  var base = value;
+  var exponent = power;
+  for (var bit = 0u; bit < 5u; bit = bit + 1u) {
+    if ((exponent & 1u) != 0u) {
+      result = ds_multiply(result, base);
+    }
+    exponent = exponent >> 1u;
+    if (exponent == 0u) {
+      break;
+    }
+    base = ds_multiply(base, base);
+  }
+  return result;
+}
+
 fn ds3_value(value: DS3) -> vec3f {
   return vec3f(ds_value(value.x), ds_value(value.y), ds_value(value.z));
 }
@@ -204,6 +248,165 @@ fn ds3_length(value: DS3) -> DS {
     ds_multiply(value.z, value.z)
   );
   return ds_sqrt(squared);
+}
+
+fn two_sum(a: f32, b: f32) -> vec2f {
+  let sum = a + b;
+  let virtual_b = sum - a;
+  let error = (a - (sum - virtual_b)) + (b - virtual_b);
+  return vec2f(sum, error);
+}
+
+fn ts_from(value: f32) -> TS {
+  return TS(value, 0.0, 0.0);
+}
+
+fn ts_value(value: TS) -> f32 {
+  return value.hi + value.mid + value.lo;
+}
+
+fn ts_add_scalar(a: TS, b: f32) -> TS {
+  // Error-free grow-expansion step from the most significant component down.
+  // Each rounding residual is handed to the next limb instead of being folded
+  // into a single DS error word.
+  let leading = two_sum(a.hi, b);
+  let middle = two_sum(a.mid, leading.y);
+  let lower = two_sum(a.lo, middle.y);
+  return TS(leading.x, middle.x, lower.x + lower.y);
+}
+
+fn ts_compress(value: TS) -> TS {
+  // Error-free compression naturally promotes a surviving middle limb after
+  // cancellation and contains no data-dependent control flow for a compiler
+  // to specialize through the recurrence.
+  let first = two_sum(value.hi, value.mid);
+  let second = two_sum(first.x, value.lo);
+  let tail = two_sum(first.y, second.y);
+  let top = two_sum(second.x, tail.x);
+  let bottom = two_sum(top.y, tail.y);
+  return TS(top.x, bottom.x, bottom.y);
+}
+
+fn ts_add_raw(a: TS, b: TS) -> TS {
+  var result = ts_add_scalar(a, b.lo);
+  result = ts_add_scalar(result, b.mid);
+  result = ts_add_scalar(result, b.hi);
+  return result;
+}
+
+fn ts_add(a: TS, b: TS) -> TS {
+  return ts_compress(ts_add_raw(a, b));
+}
+
+fn ts_negate(value: TS) -> TS {
+  return TS(-value.hi, -value.mid, -value.lo);
+}
+
+fn ts_subtract(a: TS, b: TS) -> TS {
+  return ts_add(a, ts_negate(b));
+}
+
+fn ts_multiply(a: TS, b: TS) -> TS {
+  // The leading and hi×mid products need error-free products to populate the
+  // third limb. Terms below O(2^-72) cannot affect the guarded 62-bit target,
+  // so omitting them keeps the generated GPU program compact enough to compile
+  // interactively without weakening the advertised precision tier.
+  let leading = ds_multiply(ds_from(a.hi), ds_from(b.hi));
+  var result = TS(leading.hi, leading.lo, 0.0);
+  let high_middle = ds_multiply(ds_from(a.hi), ds_from(b.mid));
+  result = ts_add_raw(result, TS(high_middle.hi, high_middle.lo, 0.0));
+  let middle_high = ds_multiply(ds_from(a.mid), ds_from(b.hi));
+  result = ts_add_raw(result, TS(middle_high.hi, middle_high.lo, 0.0));
+  result = ts_add_scalar(result, a.hi * b.lo);
+  result = ts_add_scalar(result, a.lo * b.hi);
+  result = ts_add_scalar(result, a.mid * b.mid);
+  return result;
+}
+
+fn ts_scale(value: TS, scale: f32) -> TS {
+  return ts_multiply(value, ts_from(scale));
+}
+
+fn ts_reciprocal(value: TS) -> TS {
+  var estimate = ts_from(1.0 / ts_value(value));
+  for (var iteration = 0u; iteration < 2u; iteration = iteration + 1u) {
+    let residual = ts_subtract(ts_from(1.0), ts_multiply(value, estimate));
+    estimate = ts_add(estimate, ts_multiply(estimate, residual));
+  }
+  return estimate;
+}
+
+fn ts_divide(a: TS, b: TS) -> TS {
+  return ts_multiply(a, ts_reciprocal(b));
+}
+
+fn ts_sqrt(value: TS) -> TS {
+  let initial = sqrt(max(ts_value(value), 0.0));
+  if (!(initial > 0.0)) {
+    return ts_from(0.0);
+  }
+  var estimate = ts_from(initial);
+  for (var iteration = 0u; iteration < 2u; iteration = iteration + 1u) {
+    let residual = ts_subtract(value, ts_multiply(estimate, estimate));
+    estimate = ts_add(estimate, ts_divide(residual, ts_scale(estimate, 2.0)));
+  }
+  return estimate;
+}
+
+fn ts_power(value: TS, power: u32) -> TS {
+  var result = ts_from(1.0);
+  var base = value;
+  var exponent = power;
+  for (var bit = 0u; bit < 5u; bit = bit + 1u) {
+    if ((exponent & 1u) != 0u) {
+      result = ts_multiply(result, base);
+    }
+    exponent = exponent >> 1u;
+    if (exponent == 0u) {
+      break;
+    }
+    base = ts_multiply(base, base);
+  }
+  return result;
+}
+
+fn ts3_value(value: TS3) -> vec3f {
+  return vec3f(ts_value(value.x), ts_value(value.y), ts_value(value.z));
+}
+
+fn ts3_add(a: TS3, b: TS3) -> TS3 {
+  return TS3(ts_add(a.x, b.x), ts_add(a.y, b.y), ts_add(a.z, b.z));
+}
+
+fn ts3_length(value: TS3) -> TS {
+  return ts_sqrt(ts_add(
+    ts_add(ts_multiply(value.x, value.x), ts_multiply(value.y, value.y)),
+    ts_multiply(value.z, value.z)
+  ));
+}
+
+fn ts_complex_multiply(a: TSComplex, b: TSComplex) -> TSComplex {
+  return TSComplex(
+    ts_subtract(ts_multiply(a.real, b.real), ts_multiply(a.imaginary, b.imaginary)),
+    ts_add(ts_multiply(a.real, b.imaginary), ts_multiply(a.imaginary, b.real))
+  );
+}
+
+fn ts_complex_power(value: TSComplex, power: u32) -> TSComplex {
+  var result = TSComplex(ts_from(1.0), ts_from(0.0));
+  var base = value;
+  var exponent = power;
+  for (var bit = 0u; bit < 5u; bit = bit + 1u) {
+    if ((exponent & 1u) != 0u) {
+      result = ts_complex_multiply(result, base);
+    }
+    exponent = exponent >> 1u;
+    if (exponent == 0u) {
+      break;
+    }
+    base = ts_complex_multiply(base, base);
+  }
+  return result;
 }
 
 // A complex double-single is laid out as (real.hi, real.lo, imag.hi, imag.lo).
@@ -245,18 +448,35 @@ fn power_map_ds(value: DS3, power: u32) -> DS3 {
       power
     );
   }
-  let elevation_power = ds_complex_power(
-    vec4f(rho.hi, rho.lo, value.z.hi, value.z.lo),
+  let polar_power = ds_complex_power(
+    vec4f(value.z.hi, value.z.lo, rho.hi, rho.lo),
     power
   );
-  let elevation_real = DS(elevation_power.x, elevation_power.y);
-  let elevation_imaginary = DS(elevation_power.z, elevation_power.w);
+  let polar_real = DS(polar_power.x, polar_power.y);
+  let polar_imaginary = DS(polar_power.z, polar_power.w);
   let azimuth_real = DS(azimuth_power.x, azimuth_power.y);
   let azimuth_imaginary = DS(azimuth_power.z, azimuth_power.w);
   return DS3(
-    ds_multiply(elevation_real, azimuth_real),
-    ds_multiply(elevation_real, azimuth_imaginary),
-    elevation_imaginary
+    ds_multiply(polar_imaginary, azimuth_real),
+    ds_multiply(polar_imaginary, azimuth_imaginary),
+    polar_real
+  );
+}
+
+fn power_map_ts(value: TS3, power: u32) -> TS3 {
+  let rho = ts_sqrt(ts_add(ts_multiply(value.x, value.x), ts_multiply(value.y, value.y)));
+  var azimuth_power = TSComplex(ts_from(1.0), ts_from(0.0));
+  if (abs(ts_value(rho)) > 1e-30) {
+    azimuth_power = ts_complex_power(
+      TSComplex(ts_divide(value.x, rho), ts_divide(value.y, rho)),
+      power
+    );
+  }
+  let polar_power = ts_complex_power(TSComplex(value.z, rho), power);
+  return TS3(
+    ts_multiply(polar_power.imaginary, azimuth_power.real),
+    ts_multiply(polar_power.imaginary, azimuth_power.imaginary),
+    polar_power.real
   );
 }
 
@@ -342,11 +562,11 @@ fn power_map_f32(value: vec3f, power: u32) -> vec3f {
   if (rho > 1e-12) {
     azimuth_power = complex_power(value.xy / rho, power);
   }
-  let elevation_power = complex_power(vec2f(rho, value.z), power);
+  let polar_power = complex_power(vec2f(value.z, rho), power);
   return vec3f(
-    elevation_power.x * azimuth_power.x,
-    elevation_power.x * azimuth_power.y,
-    elevation_power.y
+    polar_power.y * azimuth_power.x,
+    polar_power.y * azimuth_power.y,
+    polar_power.x
   );
 }
 
@@ -358,6 +578,18 @@ fn absolute_point_ds(local_point: vec3f) -> DS3 {
     ds_add(DS(high.x, low.x), ds_from(scale * local_point.x)),
     ds_add(DS(high.y, low.y), ds_from(scale * local_point.y)),
     ds_add(DS(high.z, low.z), ds_from(scale * local_point.z))
+  );
+}
+
+fn absolute_point_ts(local_point: vec3f) -> TS3 {
+  let high = uniforms.camera_pivot_hi_scale.xyz;
+  let middle = uniforms.camera_pivot_lo_fov.xyz;
+  let low = uniforms.camera_pivot_tail.xyz;
+  let scale = uniforms.camera_pivot_hi_scale.w;
+  return TS3(
+    ts_add(TS(high.x, middle.x, low.x), ts_from(scale * local_point.x)),
+    ts_add(TS(high.y, middle.y, low.y), ts_from(scale * local_point.y)),
+    ts_add(TS(high.z, middle.z, low.z), ts_from(scale * local_point.z))
   );
 }
 
@@ -415,7 +647,8 @@ fn mandelbulb_distance_ds(point: DS3) -> DistanceResult {
   let bailout = max(uniforms.lighting.w, 2.0);
   let scale = max(abs(uniforms.camera_pivot_hi_scale.w), 1e-30);
   var orbit = point;
-  var derivative = 1.0;
+  var derivative = ds_from(1.0);
+  var radius_ds = ds_from(0.0);
   var radius = 0.0;
   var trap = 1e10;
   var iteration = 0u;
@@ -425,7 +658,7 @@ fn mandelbulb_distance_ds(point: DS3) -> DistanceResult {
     if (i >= uniforms.limits.x) {
       break;
     }
-    let radius_ds = ds3_length(orbit);
+    radius_ds = ds3_length(orbit);
     radius = ds_value(radius_ds);
     if (!(radius >= 0.0)) {
       return DistanceResult(0.0, 0.0, f32(i), 0.0);
@@ -437,8 +670,23 @@ fn mandelbulb_distance_ds(point: DS3) -> DistanceResult {
     }
     let approximate = ds3_value(orbit);
     trap = min(trap, min(length(approximate.xy), abs(approximate.z)));
-    let safe_radius = max(radius, 1e-10);
-    derivative = min(f32(power) * pow(safe_radius, f32(power - 1u)) * derivative + 1.0, 1e30);
+    var safe_radius = radius_ds;
+    if (!(radius > 1e-10)) {
+      safe_radius = ds_from(1e-10);
+    }
+    let next_derivative = ds_add(
+      ds_scale(ds_multiply(ds_power(safe_radius, power - 1u), derivative), f32(power)),
+      ds_from(1.0)
+    );
+    if (
+      !(next_derivative.hi >= 0.0)
+      || !(abs(next_derivative.lo) <= 1e30)
+      || next_derivative.hi > 1e30
+    ) {
+      derivative = ds_from(1e30);
+    } else {
+      derivative = next_derivative;
+    }
     orbit = ds3_add(power_map_ds(orbit, power), point);
     iteration = i + 1u;
   }
@@ -447,9 +695,78 @@ fn mandelbulb_distance_ds(point: DS3) -> DistanceResult {
     return DistanceResult(0.0, max(trap, 0.0), f32(iteration), 0.0);
   }
   let safe_radius = max(radius, 1.000001);
-  let world_distance = max(0.0, 0.5 * safe_radius * log(safe_radius) / max(derivative, 1e-20));
+  let world_distance = ds_divide(
+    ds_scale(radius_ds, 0.5 * log(safe_radius)),
+    derivative
+  );
   return DistanceResult(
-    min(world_distance / scale, uniforms.palette_c_bound.w / scale),
+    min(max(ds_value(world_distance) / scale, 0.0), uniforms.palette_c_bound.w / scale),
+    max(trap, 0.0),
+    f32(iteration),
+    1.0
+  );
+}
+
+fn mandelbulb_distance_ts(point: TS3) -> DistanceResult {
+  let power = clamp(u32(uniforms.palette_a_power.w), 2u, 16u);
+  let bailout = max(uniforms.lighting.w, 2.0);
+  let scale = max(abs(uniforms.camera_pivot_hi_scale.w), 1e-30);
+  var orbit = point;
+  var derivative = ts_from(1.0);
+  var radius_ts = ts_from(0.0);
+  var radius = 0.0;
+  var trap = 1e10;
+  var iteration = 0u;
+  var escaped = false;
+
+  for (var i = 0u; i < MAX_FRACTAL_ITERATIONS; i = i + 1u) {
+    if (i >= uniforms.limits.x) {
+      break;
+    }
+    radius_ts = ts3_length(orbit);
+    radius = ts_value(radius_ts);
+    if (!(radius >= 0.0)) {
+      return DistanceResult(0.0, 0.0, f32(i), 0.0);
+    }
+    if (radius > bailout) {
+      iteration = i;
+      escaped = true;
+      break;
+    }
+    let approximate = ts3_value(orbit);
+    trap = min(trap, min(length(approximate.xy), abs(approximate.z)));
+    var safe_radius = radius_ts;
+    if (!(radius > 1e-10)) {
+      safe_radius = ts_from(1e-10);
+    }
+    let next_derivative = ts_add(
+      ts_scale(ts_multiply(ts_power(safe_radius, power - 1u), derivative), f32(power)),
+      ts_from(1.0)
+    );
+    if (
+      !(next_derivative.hi >= 0.0)
+      || !(abs(next_derivative.mid) <= 1e30)
+      || !(abs(next_derivative.lo) <= 1e30)
+      || next_derivative.hi > 1e30
+    ) {
+      derivative = ts_from(1e30);
+    } else {
+      derivative = next_derivative;
+    }
+    orbit = ts3_add(power_map_ts(orbit, power), point);
+    iteration = i + 1u;
+  }
+
+  if (!escaped) {
+    return DistanceResult(0.0, max(trap, 0.0), f32(iteration), 0.0);
+  }
+  let safe_radius = max(radius, 1.000001);
+  let world_distance = ts_divide(
+    ts_scale(radius_ts, 0.5 * log(safe_radius)),
+    derivative
+  );
+  return DistanceResult(
+    min(max(ts_value(world_distance) / scale, 0.0), uniforms.palette_c_bound.w / scale),
     max(trap, 0.0),
     f32(iteration),
     1.0
@@ -457,7 +774,10 @@ fn mandelbulb_distance_ds(point: DS3) -> DistanceResult {
 }
 
 fn mandelbulb_distance(local_point: vec3f) -> DistanceResult {
-  if (uniforms.random.w != 0u) {
+  if (ENABLE_TRIPLE_SINGLE && uniforms.random.w >= 2u) {
+    return mandelbulb_distance_ts(absolute_point_ts(local_point));
+  }
+  if (uniforms.random.w == 1u) {
     return mandelbulb_distance_ds(absolute_point_ds(local_point));
   }
   return mandelbulb_distance_f32(absolute_point_f32(local_point));
@@ -611,8 +931,8 @@ fn landscape_chart(local_xy: vec2f) -> DistanceResult {
 // both terms small; the exact complex exponent remains in deep_landscape.
 fn landscape_chart_point(local_point: vec3f) -> vec3f {
   let scale = max(abs(uniforms.camera_pivot_hi_scale.w), 1e-30);
-  let pivot = uniforms.camera_pivot_hi_scale.xyz + uniforms.camera_pivot_lo_fov.xyz;
-  return local_point + (pivot - uniforms.landscape_focus_world.xyz) / scale;
+  let camera = uniforms.camera_pivot_hi_scale.xyz + uniforms.camera_pivot_lo_fov.xyz;
+  return local_point + (camera - uniforms.landscape_focus_world.xyz) / scale;
 }
 
 fn scene_signed_field(local_point: vec3f) -> f32 {
@@ -638,7 +958,7 @@ fn accepted_epsilon(distance_along_ray: f32, secondary: bool) -> f32 {
   let full_height = max(f32(uniforms.full_resolution_tile_origin.y), 1.0);
   // The focal point is mathematical, not a finite camera body: footprint
   // follows the actual ray distance all the way into sub-pixel crevices.
-  let footprint = 2.0 * max(distance_along_ray, 1e-12) * uniforms.camera_pivot_lo_fov.w / full_height;
+  let footprint = 2.0 * max(distance_along_ray, 1e-30) * uniforms.camera_pivot_lo_fov.w / full_height;
   let scale = max(abs(uniforms.camera_pivot_hi_scale.w), 1e-30);
   let requested = uniforms.camera_right_epsilon.w / scale;
   var epsilon = max(uniforms.camera_forward_precision.w, min(requested, 0.25 * footprint));
@@ -648,62 +968,181 @@ fn accepted_epsilon(distance_along_ray: f32, secondary: bool) -> f32 {
   return epsilon;
 }
 
+// Intersect the ray with a conservative enclosure before marching. This is a
+// geometric termination condition, unlike a fixed camera-relative far plane:
+// it remains valid when a deep view makes the same world-space enclosure span
+// an enormous local distance.
+fn scene_ray_interval(origin: vec3f, direction: vec3f) -> RayInterval {
+  if (uniforms.scene_flags.x == 0u) {
+    let scale = max(abs(uniforms.camera_pivot_hi_scale.w), 1e-30);
+    var world_origin = absolute_point_f32(origin);
+    if (uniforms.random.w == 1u) {
+      world_origin = ds3_value(absolute_point_ds(origin));
+    } else if (ENABLE_TRIPLE_SINGLE && uniforms.random.w >= 2u) {
+      world_origin = ts3_value(absolute_point_ts(origin));
+    }
+    let radius = uniforms.palette_c_bound.w;
+    let projected = dot(world_origin, direction);
+    let discriminant = projected * projected - (dot(world_origin, world_origin) - radius * radius);
+    if (!(discriminant >= 0.0)) {
+      return RayInterval(0.0, 0.0, false);
+    }
+    let root = sqrt(discriminant);
+    let near = (-projected - root) / scale;
+    let far = (-projected + root) / scale;
+    if (!(far >= 0.0)) {
+      return RayInterval(0.0, 0.0, false);
+    }
+    return RayInterval(max(near, 0.0), far, true);
+  }
+
+  // landscape_chart always lies in the vertical slab between zero and the
+  // negative height amplitude. Once a ray exits that slab it cannot return to
+  // the single-valued height field, regardless of its horizontal position.
+  let chart_origin = landscape_chart_point(origin);
+  let first_height = 0.0;
+  let second_height = -uniforms.landscape_shape.x;
+  let minimum_height = min(first_height, second_height);
+  let maximum_height = max(first_height, second_height);
+  if (direction.z == 0.0) {
+    let inside_slab = chart_origin.z >= minimum_height && chart_origin.z <= maximum_height;
+    return RayInterval(0.0, 3.0e38, inside_slab);
+  }
+  let first_crossing = (minimum_height - chart_origin.z) / direction.z;
+  let second_crossing = (maximum_height - chart_origin.z) / direction.z;
+  let near = min(first_crossing, second_crossing);
+  let far = max(first_crossing, second_crossing);
+  if (!(far >= 0.0)) {
+    return RayInterval(0.0, 0.0, false);
+  }
+  return RayInterval(max(near, 0.0), far, true);
+}
+
+fn refine_distance_threshold(
+  origin: vec3f,
+  direction: vec3f,
+  initial_lower: f32,
+  initial_upper: f32,
+  secondary: bool,
+) -> f32 {
+  var lower = initial_lower;
+  var upper = initial_upper;
+  for (var refinement = 0u; refinement < 8u; refinement = refinement + 1u) {
+    let midpoint = 0.5 * (lower + upper);
+    let sample = scene_distance(origin + direction * midpoint);
+    let residual = sample.distance - accepted_epsilon(midpoint, secondary);
+    if (residual <= 0.0) {
+      upper = midpoint;
+    } else {
+      lower = midpoint;
+    }
+  }
+  return 0.5 * (lower + upper);
+}
+
+fn refine_landscape_intersection(
+  origin: vec3f,
+  direction: vec3f,
+  initial_lower: f32,
+  initial_upper: f32,
+  initial_lower_field: f32,
+  crossed_surface: bool,
+  secondary: bool,
+) -> f32 {
+  var lower = initial_lower;
+  var upper = initial_upper;
+  var lower_field = initial_lower_field;
+  for (var refinement = 0u; refinement < 8u; refinement = refinement + 1u) {
+    let midpoint = 0.5 * (lower + upper);
+    let midpoint_field = scene_signed_field(origin + direction * midpoint);
+    let is_upper = select(
+      abs(midpoint_field) <= accepted_epsilon(midpoint, secondary),
+      midpoint_field * lower_field <= 0.0,
+      crossed_surface,
+    );
+    if (is_upper) {
+      upper = midpoint;
+    } else {
+      lower = midpoint;
+      lower_field = midpoint_field;
+    }
+  }
+  return 0.5 * (lower + upper);
+}
+
 fn march_ray(origin: vec3f, direction: vec3f, secondary: bool) -> RayHit {
   let step_limit = select(uniforms.limits.y, min(uniforms.limits.y, MAX_SECONDARY_STEPS), secondary);
-  let scale = max(abs(uniforms.camera_pivot_hi_scale.w), 1e-30);
-  let bound = uniforms.palette_c_bound.w;
-  var distance_along_ray = 0.0;
+  let interval = scene_ray_interval(origin, direction);
+  if (!interval.intersects) {
+    return RayHit(origin, 0.0, accepted_epsilon(0.0, secondary), 0.0, 0.0, 0.0, 0.0, 0.0, false);
+  }
+  var distance_along_ray = interval.near;
   var position = origin;
   var last = DistanceResult(0.0, 0.0, 0.0, 0.0);
   var epsilon = accepted_epsilon(1.0, secondary);
-  var previous_distance = 0.0;
-  var previous_field = scene_signed_field(origin);
+  var previous_distance = distance_along_ray;
+  var previous_field = 0.0;
+  var previous_clearance = 0.0;
+  var has_previous = false;
+  var steps_taken = 0u;
 
   for (var step = 0u; step < MAX_PRIMARY_STEPS; step = step + 1u) {
-    if (step >= step_limit || distance_along_ray * scale > 8.0 || distance_along_ray > 24.0) {
+    if (step >= step_limit || distance_along_ray > interval.far) {
       break;
     }
     position = origin + direction * distance_along_ray;
-    if (uniforms.scene_flags.x == 0u) {
-      let approximate = absolute_point_f32(position);
-      if (length(approximate) > bound && dot(approximate, direction) > 0.0) {
-        break;
-      }
-    }
     last = scene_distance(position);
+    steps_taken = step + 1u;
     epsilon = accepted_epsilon(distance_along_ray, secondary);
-    let field = scene_signed_field(position);
-    if (uniforms.scene_flags.x == 1u && step > 0u && (abs(field) < epsilon || field * previous_field < 0.0)) {
-      var lower = previous_distance;
-      var upper = distance_along_ray;
-      var lower_field = previous_field;
-      for (var refinement = 0u; refinement < 8u; refinement = refinement + 1u) {
-        let midpoint = 0.5 * (lower + upper);
-        let midpoint_field = scene_signed_field(origin + direction * midpoint);
-        if (midpoint_field * lower_field <= 0.0) {
-          upper = midpoint;
-        } else {
-          lower = midpoint;
-          lower_field = midpoint_field;
+    if (uniforms.scene_flags.x == 1u) {
+      let field = scene_signed_field(position);
+      let crossed_surface = has_previous && field * previous_field < 0.0;
+      if (abs(field) <= epsilon || crossed_surface) {
+        if (has_previous) {
+          distance_along_ray = refine_landscape_intersection(
+            origin,
+            direction,
+            previous_distance,
+            distance_along_ray,
+            previous_field,
+            crossed_surface,
+            secondary,
+          );
+          position = origin + direction * distance_along_ray;
+          last = scene_distance(position);
+          epsilon = accepted_epsilon(distance_along_ray, secondary);
         }
+        return RayHit(position, distance_along_ray, epsilon, last.trap, last.iterations, last.distance, last.escaped, f32(steps_taken), true);
       }
-      distance_along_ray = 0.5 * (lower + upper);
-      position = origin + direction * distance_along_ray;
-      last = scene_distance(position);
-      return RayHit(position, distance_along_ray, epsilon, last.trap, last.iterations, last.distance, last.escaped, f32(step + 1u), true);
-    }
-    if (uniforms.scene_flags.x == 0u && last.distance < epsilon) {
-      return RayHit(position, distance_along_ray, epsilon, last.trap, last.iterations, last.distance, last.escaped, f32(step + 1u), true);
+      previous_field = field;
+    } else {
+      let clearance = last.distance - epsilon;
+      if (clearance <= 0.0) {
+        if (has_previous && previous_clearance > 0.0) {
+          distance_along_ray = refine_distance_threshold(
+            origin,
+            direction,
+            previous_distance,
+            distance_along_ray,
+            secondary,
+          );
+          position = origin + direction * distance_along_ray;
+          last = scene_distance(position);
+          epsilon = accepted_epsilon(distance_along_ray, secondary);
+        }
+        return RayHit(position, distance_along_ray, epsilon, last.trap, last.iterations, last.distance, last.escaped, f32(steps_taken), true);
+      }
+      previous_clearance = clearance;
     }
     previous_distance = distance_along_ray;
-    previous_field = field;
+    has_previous = true;
     let safe_step = max(last.distance * uniforms.camera_up_safety.w, epsilon * 0.2);
     distance_along_ray = distance_along_ray + safe_step;
     if (!(distance_along_ray >= 0.0)) {
       break;
     }
   }
-  return RayHit(position, distance_along_ray, epsilon, last.trap, last.iterations, last.distance, last.escaped, f32(step_limit), false);
+  return RayHit(position, distance_along_ray, epsilon, last.trap, last.iterations, last.distance, last.escaped, f32(steps_taken), false);
 }
 
 fn surface_normal(position: vec3f, local_epsilon: f32) -> vec3f {
@@ -819,9 +1258,18 @@ fn view_light_axis() -> vec3f {
   return normalize(behind_camera + vec3f(0.0, 0.0, 0.62));
 }
 
+fn dome_cosine_radius() -> f32 {
+  let angle = select(
+    uniforms.material.z,
+    min(uniforms.material.z, 0.42),
+    uniforms.scene_flags.z == 1u
+  );
+  return cos(angle);
+}
+
 fn environment_radiance(direction: vec3f) -> vec3f {
   let dome_axis = view_light_axis();
-  let cosine_radius = cos(uniforms.material.z);
+  let cosine_radius = dome_cosine_radius();
   let dome = smoothstep(cosine_radius, 1.0, dot(direction, dome_axis));
   let vertical = 0.3 + 0.7 * clamp(direction.z * 0.5 + 0.5, 0.0, 1.0);
   let background = mix(vec3f(0.018, 0.022, 0.024), vec3f(0.11, 0.125, 0.13), vertical)
@@ -883,17 +1331,14 @@ fn sample_uniform_cone(axis: vec3f, cosine_radius: f32, state: ptr<function, u32
 
 fn dome_pdf(direction: vec3f) -> f32 {
   let axis = view_light_axis();
-  let cosine_radius = cos(uniforms.material.z);
+  let cosine_radius = dome_cosine_radius();
   let solid_angle = TWO_PI * max(1.0 - cosine_radius, 1e-5);
   return select(0.0, 1.0 / solid_angle, dot(direction, axis) >= cosine_radius);
 }
 
 fn sample_dome(state: ptr<function, u32>) -> vec3f {
   let axis = view_light_axis();
-  if (uniforms.scene_flags.z == 1u) {
-    return sample_uniform_cone(axis, cos(min(uniforms.material.z, 0.42)), state);
-  }
-  return sample_uniform_cone(axis, cos(uniforms.material.z), state);
+  return sample_uniform_cone(axis, dome_cosine_radius(), state);
 }
 
 fn power_heuristic(first_pdf: f32, second_pdf: f32) -> f32 {
@@ -924,7 +1369,9 @@ fn sample_bsdf(normal: vec3f, view: vec3f, albedo: vec3f, state: ptr<function, u
   if (choose_specular) {
     direction = reflect(-view, sample_ggx_half(normal, state));
     if (dot(normal, direction) <= 0.0) {
-      direction = sample_cosine_hemisphere(normal, state);
+      // The sampled microfacet reflects below the surface and contributes
+      // zero; substituting a diffuse direction would not match the mixture PDF.
+      return BsdfSample(normal, vec3f(0.0), 0.0, true);
     }
   } else {
     direction = sample_cosine_hemisphere(normal, state);
@@ -959,7 +1406,7 @@ fn analytic_surface(albedo: vec3f, normal: vec3f, view: vec3f, position: vec3f, 
   );
   let evaluation = evaluate_bsdf(normal, view, light, albedo);
   let n_dot_l = max(dot(normal, light), 0.0);
-  let fill = albedo * uniforms.lighting.y * 0.18;
+  let fill = albedo * uniforms.lighting.y * 0.28;
   let direct = evaluation.value * n_dot_l * uniforms.lighting.x * 1.8;
   return (direct + fill) * ambient_occlusion(position, normal, epsilon);
 }
@@ -984,7 +1431,7 @@ fn camera_direction(local_pixel: vec2u) -> vec3f {
 }
 
 fn camera_origin() -> vec3f {
-  return -normalize(uniforms.camera_forward_precision.xyz);
+  return vec3f(0.0);
 }
 
 fn trace_primary(pixel: vec2u) -> RayHit {
@@ -1036,7 +1483,10 @@ fn trace_path(pixel: vec2u, sample_index: u32) -> PathSample {
     if (bounce >= uniforms.limits.z) {
       break;
     }
-    let hit = march_ray(origin, direction, true);
+    // Bounce zero is still a primary camera ray. It must use the same march
+    // budget and hit epsilon as the sharp geometry pass; only continuation and
+    // shadow rays use the deliberately cheaper secondary policy.
+    let hit = march_ray(origin, direction, bounce > 0u);
     if (!hit.hit) {
       let light_pdf = dome_pdf(direction);
       let mis = select(1.0, power_heuristic(previous_pdf, light_pdf), bounce > 0u);
@@ -1208,13 +1658,7 @@ fn accumulate_path(pixel: vec2u, sample_index: u32) {
   write_display(pixel, mean);
 }
 
-@compute @workgroup_size(8, 8, 1)
-fn trace_flight(@builtin(global_invocation_id) id: vec3u) {
-  let pixel = id.xy;
-  let dimensions = uniforms.local_resolution_sample_phase.xy;
-  if (any(pixel >= dimensions)) {
-    return;
-  }
+fn render_flight_pixel(pixel: vec2u, dimensions: vec2u) {
   let hit = trace_primary(pixel);
   let index = pixel.y * dimensions.x + pixel.x;
   if (!hit.hit) {
@@ -1233,13 +1677,7 @@ fn trace_flight(@builtin(global_invocation_id) id: vec3u) {
   write_display(pixel, analytic_surface(albedo, normal, -direction, hit.position, hit.epsilon));
 }
 
-@compute @workgroup_size(8, 8, 1)
-fn trace_geometry(@builtin(global_invocation_id) id: vec3u) {
-  let pixel = id.xy;
-  let dimensions = uniforms.local_resolution_sample_phase.xy;
-  if (any(pixel >= dimensions)) {
-    return;
-  }
+fn render_geometry_pixel(pixel: vec2u, dimensions: vec2u) {
   let index = pixel.y * dimensions.x + pixel.x;
   let direction = camera_direction(pixel);
   let hit = trace_primary(pixel);
@@ -1257,15 +1695,7 @@ fn trace_geometry(@builtin(global_invocation_id) id: vec3u) {
   write_display(pixel, shade_geometry(pixel, record, detail));
 }
 
-@compute @workgroup_size(8, 8, 1)
-fn trace_progressive(@builtin(global_invocation_id) id: vec3u) {
-  let phase = uniforms.local_resolution_sample_phase.w & 3u;
-  let phase_offset = vec2u(phase & 1u, (phase >> 1u) & 1u);
-  let pixel = id.xy * 2u + phase_offset;
-  let dimensions = uniforms.local_resolution_sample_phase.xy;
-  if (any(pixel >= dimensions)) {
-    return;
-  }
+fn render_progressive_pixel(pixel: vec2u) {
   accumulate_path(pixel, uniforms.local_resolution_sample_phase.z);
 }
 
@@ -1284,13 +1714,7 @@ fn shade_cached_geometry(@builtin(global_invocation_id) id: vec3u) {
   write_display(pixel, beauty);
 }
 
-@compute @workgroup_size(8, 8, 1)
-fn trace_offline(@builtin(global_invocation_id) id: vec3u) {
-  let pixel = id.xy;
-  let dimensions = uniforms.local_resolution_sample_phase.xy;
-  if (any(pixel >= dimensions)) {
-    return;
-  }
+fn render_offline_pixel(pixel: vec2u) {
   let batch = clamp(uniforms.random.z, 1u, MAX_OFFLINE_BATCH);
   for (var index = 0u; index < MAX_OFFLINE_BATCH; index = index + 1u) {
     if (index >= batch) {
@@ -1298,6 +1722,48 @@ fn trace_offline(@builtin(global_invocation_id) id: vec3u) {
     }
     accumulate_path(pixel, uniforms.local_resolution_sample_phase.z + index);
   }
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn trace_flight(@builtin(global_invocation_id) id: vec3u) {
+  let pixel = id.xy;
+  let dimensions = uniforms.local_resolution_sample_phase.xy;
+  if (any(pixel >= dimensions)) {
+    return;
+  }
+  render_flight_pixel(pixel, dimensions);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn trace_geometry(@builtin(global_invocation_id) id: vec3u) {
+  let phase = uniforms.local_resolution_sample_phase.w & 3u;
+  let phase_offset = vec2u(phase & 1u, (phase >> 1u) & 1u);
+  let pixel = id.xy * 2u + phase_offset;
+  let dimensions = uniforms.local_resolution_sample_phase.xy;
+  if (any(pixel >= dimensions)) {
+    return;
+  }
+  render_geometry_pixel(pixel, dimensions);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn trace_progressive(@builtin(global_invocation_id) id: vec3u) {
+  let phase = uniforms.local_resolution_sample_phase.w & 3u;
+  let phase_offset = vec2u(phase & 1u, (phase >> 1u) & 1u);
+  let pixel = id.xy * 2u + phase_offset;
+  if (any(pixel >= uniforms.local_resolution_sample_phase.xy)) {
+    return;
+  }
+  render_progressive_pixel(pixel);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn trace_offline(@builtin(global_invocation_id) id: vec3u) {
+  let pixel = id.xy;
+  if (any(pixel >= uniforms.local_resolution_sample_phase.xy)) {
+    return;
+  }
+  render_offline_pixel(pixel);
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -1367,12 +1833,37 @@ fn precision_self_test(@builtin(global_invocation_id) id: vec3u) {
   if (any(id != vec3u(0u))) {
     return;
   }
-  let point = DS3(DS(0.25, 1e-8), DS(-0.3, -2e-8), DS(0.1, 3e-8));
+  let point = TS3(
+    TS(0.25, 1e-8, 1e-16),
+    TS(-0.3, -2e-8, -2e-16),
+    TS(0.1, 3e-8, 3e-16)
+  );
   var orbit = point;
   for (var iteration = 0u; iteration < 3u; iteration = iteration + 1u) {
-    orbit = ds3_add(power_map_ds(orbit, 8u), point);
+    orbit = ts3_add(power_map_ts(orbit, 8u), point);
   }
-  precision_test_output[0] = vec4f(orbit.x.hi, orbit.x.lo, orbit.y.hi, orbit.y.lo);
-  precision_test_output[1] = vec4f(orbit.z.hi, orbit.z.lo, 44.0, 1.0);
+  precision_test_output[0] = vec4f(orbit.x.hi, orbit.x.mid, orbit.x.lo, orbit.y.hi);
+  precision_test_output[1] = vec4f(orbit.y.mid, orbit.y.lo, orbit.z.hi, orbit.z.mid);
+  precision_test_output[2] = vec4f(orbit.z.lo, 62.0, 1.0, 0.0);
+  // A plain f32 or two-component implementation loses the 2^-50 term when
+  // it is added beside 1. This cancellation identity therefore tests the
+  // expansion itself instead of trusting the marker above.
+  let retained = ts_subtract(
+    TS(1.0, 2.98023223876953125e-8, 8.8817841970012523e-16),
+    ts_from(1.0)
+  );
+  precision_test_output[3] = vec4f(retained.hi, retained.mid, retained.lo, 1.0);
+  let multiplicand = TS(1.0, 2.98023223876953125e-8, 8.8817841970012523e-16);
+  let multiplied = ts_subtract(ts_multiply(multiplicand, multiplicand), ts_from(1.0));
+  precision_test_output[4] = vec4f(multiplied.hi, multiplied.mid, multiplied.lo, 1.0);
+  // Cancellation must promote the surviving limbs before multiplication. A
+  // non-normalized TS(0, 2^-25, 2^-50) loses its 2^-74 cross term here.
+  let retained_squared = ts_multiply(retained, retained);
+  precision_test_output[5] = vec4f(
+    retained_squared.hi,
+    retained_squared.mid,
+    retained_squared.lo,
+    1.0
+  );
 }
 `;

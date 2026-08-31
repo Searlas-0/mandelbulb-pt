@@ -40,8 +40,10 @@ export interface RenderRequest {
   readonly mode: RendererMode;
   /** Optional deterministic salt for repeatable captures. */
   readonly seed?: number;
-  /** Conservative visible-surface distance used only for LOD and precision policy. */
+  /** Conservative nearest-visible-surface distance used only for geometry LOD. */
   readonly surfaceDistanceHint?: number;
+  /** Center-visible depth used to estimate the projected world size of one pixel. */
+  readonly projectionDistanceHint?: number;
   /**
    * Exact camera-scale projection for settled deep-coordinate work. The live
    * camera remains a bounded number-based proxy; landscape perturbation can
@@ -118,9 +120,19 @@ export interface CaptureOptions {
 }
 
 export interface SurfacePick {
-  /** World-space distance along the current center ray. */
+  /** World-space distance along this camera ray. */
   readonly distance: number;
   readonly normal: Vec3;
+  readonly rayDirection: Vec3;
+  /** World-space acceptance epsilon used for this primary hit. */
+  readonly surfaceEpsilon: number;
+}
+
+export interface VisibleSurfaceProbe {
+  /** Hit along the center ray, retained for dolly targeting and projected footprint. */
+  readonly center: SurfacePick | null;
+  /** Closest hit in the small center-weighted navigation stencil. */
+  readonly nearest: SurfacePick | null;
 }
 
 export interface PixelInspection {

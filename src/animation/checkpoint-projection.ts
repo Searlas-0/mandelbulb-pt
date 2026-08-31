@@ -36,7 +36,9 @@ export const ACTIVE_CHECKPOINT_LOCAL_BOUND = 64;
 
 /** The Mandelbulb shader has no exact checkpoint-origin input below this floor. */
 export const MANDELBULB_LEGACY_DEPTH_FLOOR: BinaryScale = Object.freeze({
-  octave: MIN_LOG2_DISTANCE,
+  // This is an estimator capability guard, deliberately independent of the
+  // legacy camera's wider serialization/safety interval.
+  octave: -40,
   fraction: 0,
 });
 
@@ -231,7 +233,7 @@ function projectMandelbulb(
   if (compareBinaryScales(camera.explorerScale, MANDELBULB_LEGACY_DEPTH_FLOOR) < 0) {
     return {
       ...failure(input, camera.explorerScale, 'mandelbulb-deep-unsupported',
-        `The Mandelbulb shader cannot project an exact checkpoint origin below 2^${MIN_LOG2_DISTANCE}; use Landscape perturbation or stop at the renderer floor.`),
+        `The Mandelbulb shader cannot project an exact checkpoint origin below 2^${MANDELBULB_LEGACY_DEPTH_FLOOR.octave}; use Landscape perturbation or stop at the renderer floor.`),
       minimumSupportedScale: { ...MANDELBULB_LEGACY_DEPTH_FLOOR },
     };
   }

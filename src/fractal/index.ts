@@ -3,6 +3,7 @@ export * from './fixed-reference';
 export * from './heightfield';
 export * from './landscape';
 export * from './mandelbrot';
+export * from './mandelbulb';
 export * from './manual-reference';
 export * from './perturbation';
 export * from './reference-atlas';

@@ -35,12 +35,14 @@ import {
   type RenderRequest,
   type PixelInspection,
   type SurfacePick,
+  type VisibleSurfaceProbe,
   type TiledFrameImage,
   type TiledFrameOptions,
   type TiledFrameQualityMetadata,
   type TiledFrameStopReason,
 } from './types';
 import type { PrecisionPolicy } from './precision';
+import { canonicalMandelbulbPower } from '../fractal/mandelbulb';
 import {
   createDeepResolutionLockToken,
   markReferenceBuildFailed,
@@ -53,6 +55,8 @@ import {
 interface PipelineSet {
   readonly progressive: GPUComputePipeline;
   readonly offline: GPUComputePipeline;
+  readonly deepProgressive: LazyComputePipeline;
+  readonly deepOffline: LazyComputePipeline;
   readonly flight: GPUComputePipeline;
   readonly geometry: GPUComputePipeline;
   readonly shadeCached: GPUComputePipeline;
@@ -61,6 +65,11 @@ interface PipelineSet {
   readonly precisionTest: GPUComputePipeline;
   readonly present: GPURenderPipeline;
   readonly capture: GPUComputePipeline;
+}
+
+interface LazyComputePipeline {
+  current: GPUComputePipeline | null;
+  load(): Promise<GPUComputePipeline | null>;
 }
 interface ResourceSet {
   readonly history: GPUBuffer;
@@ -118,7 +127,10 @@ const DEFAULT_PRECISION: PrecisionPolicy = {
   precisionFloorLocal: 2 ** -19,
   magnification: 1,
   f32Ulp: 2 ** -23,
-  deepUlp: 2 ** -44,
+  doubleSingleUlp: 2 ** -44,
+  tripleSingleUlp: 2 ** -62,
+  hostUlp: 2 ** -52,
+  deepUlp: 2 ** -62,
 };
 
 const DEFAULT_DEEP_RESOLUTION_DECISION: DeepResolutionDecision = Object.freeze({
@@ -145,9 +157,11 @@ export class WebGPURenderer {
   private width = 1;
   private height = 1;
   private phase = 0;
+  private geometryPhase = 0;
   private samples = 0;
   private generation = 0;
   private geometryReady = false;
+  private settledBaselineReady = false;
   private radianceDirty = false;
   private needsHistoryClear = true;
   private needsDisplayClear = true;
@@ -162,6 +176,7 @@ export class WebGPURenderer {
   private readonly referenceOrbitProvider = new FixedPointReferenceOrbitProvider({
     guardBits: DEFAULT_MANUAL_REFERENCE_GUARD_BITS,
   });
+  private landscapeReferenceAbortController: AbortController | null = null;
   private uploadedReferenceKey = '';
   private landscapeReferenceState: LandscapeReferenceState = 'not-needed';
   private lastDeepResolutionDecision = DEFAULT_DEEP_RESOLUTION_DECISION;
@@ -198,6 +213,16 @@ export class WebGPURenderer {
 
   public get supportsDeepPrecision(): boolean {
     return this.deepPrecisionAvailable;
+  }
+
+  /** Lazily prepares the expensive triple-single transport variant after opt-in. */
+  public async prepareDeepPathPipeline(signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
+    const pipeline = await this.requirePipelines().deepProgressive.load();
+    signal?.throwIfAborted();
+    if (pipeline === null) {
+      throw new RendererUnavailableError('The triple-single path pipeline could not be compiled.');
+    }
   }
 
   /** Snapshot a committed authorization token; no GPU work starts here. */
@@ -265,12 +290,11 @@ export class WebGPURenderer {
   }
 
   private get reportedPrecisionTier(): PrecisionPolicy['tier'] {
-    if (this.lastMode === 'flight') {
-      return 'f32';
-    }
     return this.landscapeReferenceState === 'unavailable'
       ? 'deep-unavailable'
-      : this.lastPrecision.tier;
+      : this.landscapeReferenceState === 'active'
+        ? 'landscape-reference'
+        : this.lastPrecision.tier;
   }
 
   public async initialize(): Promise<void> {
@@ -321,8 +345,11 @@ export class WebGPURenderer {
 
   /** Discard camera-visible geometry and all stochastic history. */
   public invalidate(): void {
+    this.cancelLandscapeReferencePreparation();
     this.generation += 1;
     this.geometryReady = false;
+    this.geometryPhase = 0;
+    this.settledBaselineReady = false;
     this.lastGeometrySignature = '';
     this.invalidateRadianceInternal(false);
   }
@@ -336,6 +363,12 @@ export class WebGPURenderer {
   public async render(request: RenderRequest): Promise<RenderFrameResult> {
     this.requireReady();
     if (this.activeWork) {
+      if (
+        request.mode === 'flight'
+        || createGeometrySignature(request) !== this.lastGeometrySignature
+      ) {
+        this.cancelLandscapeReferencePreparation();
+      }
       await this.activeWork;
       return this.makeResult(false, request.mode, 'busy');
     }
@@ -375,45 +408,69 @@ export class WebGPURenderer {
 
   /** Read the current center-pixel primary hit without retracing the scene. */
   public async pickSurface(): Promise<SurfacePick | null> {
+    return (await this.probeVisibleSurfaces()).center;
+  }
+
+  /**
+   * Read a seven-ray, center-weighted navigation stencil in one GPU copy.
+   * The closest visible hit supplies a conservative local movement plane while
+   * the true center hit remains authoritative for dolly focus and pixel scale.
+   */
+  public async probeVisibleSurfaces(): Promise<VisibleSurfaceProbe> {
     this.requireReady();
     while (this.activeWork) {
       await this.activeWork;
     }
-    if (!this.geometryReady || !this.lastRequest) {
-      return null;
+    if (!this.lastRequest || (this.lastMode !== 'flight' && !this.geometryReady)) {
+      return { center: null, nearest: null };
     }
     const device = this.requireDevice();
     const resources = this.requireResources();
-    const x = Math.floor(this.width / 2);
-    const y = Math.floor(this.height / 2);
-    const offset = (y * this.width + x)
-      * RECORD_BYTES_PER_PIXEL
-      * GEOMETRY_RECORDS_PER_PIXEL;
+    const request = this.lastRequest;
+    const pixels = navigationProbePixels(this.width, this.height);
+    const probeByteSize = RECORD_BYTES_PER_PIXEL * GEOMETRY_RECORDS_PER_PIXEL;
     const readback = device.createBuffer({
-      label: 'Center surface pick readback',
-      size: RECORD_BYTES_PER_PIXEL,
+      label: 'Visible surface probe readback',
+      size: probeByteSize * pixels.length,
       usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
     });
     try {
-      const encoder = device.createCommandEncoder({ label: 'Read center surface pick' });
-      encoder.copyBufferToBuffer(resources.geometry, offset, readback, 0, RECORD_BYTES_PER_PIXEL);
+      const encoder = device.createCommandEncoder({ label: 'Read visible surface probe' });
+      pixels.forEach(([x, y], index) => {
+        const sourceOffset = (y * this.width + x) * probeByteSize;
+        encoder.copyBufferToBuffer(
+          resources.geometry,
+          sourceOffset,
+          readback,
+          index * probeByteSize,
+          probeByteSize,
+        );
+      });
       device.queue.submit([encoder.finish()]);
       await readback.mapAsync(GPUMapMode.READ);
-      const bytes = readback.getMappedRange();
-      const record = new Float32Array(bytes.slice(0));
-      const packed = new Uint32Array(record.buffer)[3] ?? 0;
-      if ((record[0] ?? -1) < 0) {
-        return null;
-      }
-      const normal = decodeOctahedral(packed);
-      const sceneScale = binaryScaleApproximate(this.lastRequest.scene.focusScale);
-      return {
-        distance:
-          (record[0] ?? 0)
-          * getCameraPose(this.lastRequest.camera).distance
-          * sceneScale,
-        normal,
-      };
+      const copied = new Uint8Array(readback.getMappedRange().slice(0));
+      const sceneScale = binaryScaleApproximate(request.scene.focusScale);
+      const worldScale = getCameraPose(request.camera).distance * sceneScale;
+      const hits = pixels.map(([x, y], index): SurfacePick | null => {
+        const byteOffset = index * probeByteSize;
+        const record = new Float32Array(copied.buffer, byteOffset, 8);
+        const distance = (record[0] ?? -1) * worldScale;
+        if (!Number.isFinite(distance) || distance < 0) {
+          return null;
+        }
+        const packed = new Uint32Array(copied.buffer, byteOffset, 8)[3] ?? 0;
+        return {
+          distance,
+          normal: decodeOctahedral(packed),
+          rayDirection: cameraRayDirection(request, x, y, this.width, this.height),
+          surfaceEpsilon: Math.max(0, record[7] ?? 0) * worldScale,
+        };
+      });
+      const center = hits[0] ?? null;
+      const nearest = hits
+        .filter((pick): pick is SurfacePick => pick !== null)
+        .sort((first, second) => first.distance - second.distance)[0] ?? null;
+      return { center, nearest };
     } finally {
       if (readback.mapState === 'mapped') {
         readback.unmap();
@@ -509,6 +566,7 @@ export class WebGPURenderer {
     if (this.disposed) {
       return;
     }
+    this.cancelLandscapeReferencePreparation();
     this.disposed = true;
     this.initialized = false;
     this.destroyResources();
@@ -765,6 +823,8 @@ export class WebGPURenderer {
     if (request.mode === 'flight') {
       if (this.lastMode !== 'flight') {
         this.geometryReady = false;
+        this.geometryPhase = 0;
+        this.settledBaselineReady = false;
       }
     } else if (
       geometrySignature !== this.lastGeometrySignature ||
@@ -779,11 +839,16 @@ export class WebGPURenderer {
     this.lastGeometrySignature = geometrySignature;
     this.lastRadianceSignature = radianceSignature;
     this.lastRequest = request;
+    const needsSettledBaseline = request.mode !== 'flight'
+      && !this.geometryReady
+      && !this.settledBaselineReady;
     const directContext: TraceUniformContext = {
       width: this.width,
       height: this.height,
       sampleIndex: this.samples,
-      phase: this.phase,
+      phase: request.mode !== 'flight' && !this.geometryReady
+        ? this.geometryPhase
+        : this.phase,
       deepArithmeticEnabled: false,
     };
     const preliminary = resolveTraceConfiguration(request, directContext);
@@ -796,14 +861,42 @@ export class WebGPURenderer {
       deepArithmeticEnabled: this.lastDeepResolutionDecision.enabled,
     };
     const resolved = resolveTraceConfiguration(request, baseContext);
-    const referenceContext = await this.prepareLandscapeReference(
-      request,
-      resolved.effectiveIterations,
-      this.lastDeepResolutionDecision,
-    );
+    let referenceContext: LandscapeReferenceContext = {
+      landscapeReferenceLength: 0,
+      landscapeReferenceEnabled: false,
+    };
+    if (needsSettledBaseline) {
+      // Put a sharp, complete direct image on screen before starting any
+      // potentially expensive exact-reference preparation.
+      this.cancelLandscapeReferencePreparation();
+      this.landscapeReferenceState = 'not-needed';
+    } else {
+      try {
+        referenceContext = await this.prepareLandscapeReference(
+          request,
+          resolved.effectiveIterations,
+          this.lastDeepResolutionDecision,
+        );
+      } catch (error) {
+        if (isAbortError(error)) {
+          return this.makeResult(false, request.mode, 'busy');
+        }
+        throw error;
+      }
+    }
     const contextData: TraceUniformContext = { ...baseContext, ...referenceContext };
-    this.lastPrecision = resolved.precision;
-    const traceUniformData = createTraceUniformData(request, contextData);
+    const submittedContext: TraceUniformContext = needsSettledBaseline
+      ? {
+          ...contextData,
+          deepArithmeticEnabled: false,
+          forceF32Geometry: true,
+          landscapeReferenceLength: 0,
+          landscapeReferenceEnabled: false,
+        }
+      : contextData;
+    const submittedConfiguration = resolveTraceConfiguration(request, submittedContext);
+    this.lastPrecision = submittedConfiguration.precision;
+    const traceUniformData = createTraceUniformData(request, submittedContext);
     device.queue.writeBuffer(resources.traceUniform, 0, traceUniformData);
     device.queue.writeBuffer(
       resources.presentUniform,
@@ -832,6 +925,7 @@ export class WebGPURenderer {
     }
 
     let completedGeometry = false;
+    let completedSettledBaseline = false;
     let completedRadianceRefresh = false;
     let completedProgressivePhase = false;
     if (request.mode === 'flight') {
@@ -843,13 +937,25 @@ export class WebGPURenderer {
         divideRoundUp(this.height, WORKGROUP_SIZE),
       );
       pass.end();
-    } else if (!this.geometryReady) {
-      const pass = encoder.beginComputePass({ label: 'Full-detail visible geometry' });
-      pass.setPipeline(pipelines.geometry);
-      pass.setBindGroup(0, resources.geometryBindGroup);
+    } else if (needsSettledBaseline) {
+      const pass = encoder.beginComputePass({ label: 'Full-frame f32 geometry baseline' });
+      pass.setPipeline(pipelines.flight);
+      pass.setBindGroup(0, resources.flightBindGroup);
       pass.dispatchWorkgroups(
         divideRoundUp(this.width, WORKGROUP_SIZE),
         divideRoundUp(this.height, WORKGROUP_SIZE),
+      );
+      pass.end();
+      completedSettledBaseline = true;
+    } else if (!this.geometryReady) {
+      const pass = encoder.beginComputePass({
+        label: `Full-detail geometry phase ${this.geometryPhase + 1}/4`,
+      });
+      pass.setPipeline(pipelines.geometry);
+      pass.setBindGroup(0, resources.geometryBindGroup);
+      pass.dispatchWorkgroups(
+        divideRoundUp(this.width, WORKGROUP_SIZE * 2),
+        divideRoundUp(this.height, WORKGROUP_SIZE * 2),
       );
       pass.end();
       completedGeometry = true;
@@ -864,17 +970,36 @@ export class WebGPURenderer {
       pass.end();
       completedRadianceRefresh = true;
     } else {
-      const pass = encoder.beginComputePass({
-        label: `Indirect refinement phase ${this.phase + 1}/4`,
-      });
-      pass.setPipeline(pipelines.progressive);
-      pass.setBindGroup(0, resources.progressiveBindGroup);
-      pass.dispatchWorkgroups(
-        divideRoundUp(this.width, WORKGROUP_SIZE * PHASE_GRID_SIZE),
-        divideRoundUp(this.height, WORKGROUP_SIZE * PHASE_GRID_SIZE),
-      );
-      pass.end();
-      completedProgressivePhase = true;
+      const progressivePipeline = requiresDeepMandelbulbPath(
+        request,
+        submittedConfiguration.precision,
+      )
+        ? pipelines.deepProgressive.current
+        : pipelines.progressive;
+      if (progressivePipeline === null) {
+        void pipelines.deepProgressive.load();
+        const pass = encoder.beginComputePass({ label: 'Await deep path pipeline' });
+        pass.setPipeline(pipelines.shadeCached);
+        pass.setBindGroup(0, resources.shadeCachedBindGroup);
+        pass.dispatchWorkgroups(
+          divideRoundUp(this.width, WORKGROUP_SIZE),
+          divideRoundUp(this.height, WORKGROUP_SIZE),
+        );
+        pass.end();
+        completedRadianceRefresh = true;
+      } else {
+        const pass = encoder.beginComputePass({
+          label: `Indirect refinement phase ${this.phase + 1}/4`,
+        });
+        pass.setPipeline(progressivePipeline);
+        pass.setBindGroup(0, resources.progressiveBindGroup);
+        pass.dispatchWorkgroups(
+          divideRoundUp(this.width, WORKGROUP_SIZE * PHASE_GRID_SIZE),
+          divideRoundUp(this.height, WORKGROUP_SIZE * PHASE_GRID_SIZE),
+        );
+        pass.end();
+        completedProgressivePhase = true;
+      }
     }
 
     if (completedProgressivePhase) {
@@ -913,9 +1038,15 @@ export class WebGPURenderer {
     this.lastExposure = resolved.normalized.exposure;
 
     if (submissionGeneration === this.generation) {
+      if (completedSettledBaseline) {
+        this.settledBaselineReady = true;
+      }
       if (completedGeometry) {
-        this.geometryReady = true;
-        this.radianceDirty = false;
+        this.geometryPhase = (this.geometryPhase + 1) % 4;
+        if (this.geometryPhase === 0) {
+          this.geometryReady = true;
+          this.radianceDirty = false;
+        }
       }
       if (completedRadianceRefresh) {
         this.radianceDirty = false;
@@ -993,6 +1124,15 @@ export class WebGPURenderer {
       phase: 0,
       deepArithmeticEnabled: deepResolutionDecision.enabled,
     });
+    const offlinePipeline = requiresDeepMandelbulbPath(
+      qualityRequest,
+      qualityConfiguration.precision,
+    )
+      ? await pipelines.deepOffline.load()
+      : pipelines.offline;
+    if (offlinePipeline === null) {
+      throw new RendererUnavailableError('The deep offline path pipeline could not be compiled.');
+    }
 
     let tileIndex = 0;
     for (let tileY = 0; tileY < height; tileY += tileSize) {
@@ -1006,6 +1146,7 @@ export class WebGPURenderer {
           qualityRequest,
           qualityConfiguration.effectiveIterations,
           deepResolutionDecision,
+          options.signal,
         );
         device.queue.writeBuffer(
           resources.traceUniform,
@@ -1033,8 +1174,8 @@ export class WebGPURenderer {
         geometryEncoder.clearBuffer(resources.moments);
         geometryEncoder.clearBuffer(resources.transportAov);
         const geometryPass = geometryEncoder.beginComputePass({ label: 'Offline primary G-buffer' });
-        geometryPass.setPipeline(pipelines.geometry);
-        geometryPass.setBindGroup(0, resources.geometryBindGroup);
+        geometryPass.setPipeline(pipelines.flight);
+        geometryPass.setBindGroup(0, resources.flightBindGroup);
         geometryPass.dispatchWorkgroups(
           divideRoundUp(localWidth, WORKGROUP_SIZE),
           divideRoundUp(localHeight, WORKGROUP_SIZE),
@@ -1070,7 +1211,7 @@ export class WebGPURenderer {
           );
           const encoder = device.createCommandEncoder({ label: 'Offline indirect sample batch' });
           const pass = encoder.beginComputePass();
-          pass.setPipeline(pipelines.offline);
+          pass.setPipeline(offlinePipeline);
           pass.setBindGroup(0, resources.offlineBindGroup);
           pass.dispatchWorkgroups(
             divideRoundUp(localWidth, WORKGROUP_SIZE),
@@ -1306,11 +1447,13 @@ export class WebGPURenderer {
     request: RenderRequest,
     maxIterations: number,
     decision: DeepResolutionDecision,
+    signal?: AbortSignal,
   ): Promise<LandscapeReferenceContext> {
     const disabled: LandscapeReferenceContext = {
       landscapeReferenceLength: 0,
       landscapeReferenceEnabled: false,
     };
+    this.cancelLandscapeReferencePreparation();
     this.landscapeReferenceState = 'not-needed';
     if (
       request.mode === 'flight'
@@ -1327,6 +1470,15 @@ export class WebGPURenderer {
       return disabled;
     }
 
+    const controller = new AbortController();
+    this.landscapeReferenceAbortController = controller;
+    const forwardAbort = (): void => controller.abort(signal?.reason);
+    if (signal?.aborted) {
+      forwardAbort();
+    } else {
+      signal?.addEventListener('abort', forwardAbort, { once: true });
+    }
+
     try {
       const token = decision.token;
       const domain = token.domain;
@@ -1341,7 +1493,9 @@ export class WebGPURenderer {
         scale: domain.targetScale,
         precisionBits: domain.orbit.precisionBits,
         escapeRadius: domain.orbit.escapeRadius,
+        signal: controller.signal,
       });
+      controller.signal.throwIfAborted();
       const packed = orbit.splitFloat32?.valuesHiLo;
       const sampleLength = Math.min(
         MAX_REFERENCE_SAMPLES,
@@ -1369,13 +1523,25 @@ export class WebGPURenderer {
         landscapeReferenceLength: sampleLength,
         landscapeReferenceEnabled: true,
       };
-    } catch {
+    } catch (error) {
+      if (controller.signal.aborted || isAbortError(error)) {
+        throw asAbortError(error);
+      }
       // A scale beyond the configured precision budget stays navigable via
       // the bounded proxy and is explicitly not labelled as deep precision.
       this.landscapeReferenceState = 'unavailable';
       this.lastDeepResolutionDecision = markReferenceBuildFailed(decision);
       return disabled;
+    } finally {
+      signal?.removeEventListener('abort', forwardAbort);
+      if (this.landscapeReferenceAbortController === controller) {
+        this.landscapeReferenceAbortController = null;
+      }
     }
+  }
+
+  private cancelLandscapeReferencePreparation(): void {
+    this.landscapeReferenceAbortController?.abort('superseded renderer work');
   }
 
   private makeResult(
@@ -1467,36 +1633,104 @@ async function createPipelines(
   const captureModule = await createShaderModule(device, 'PNG capture shader', CAPTURE_SHADER);
   device.pushErrorScope('validation');
   try {
-    const [progressive, offline, flight, geometry, shadeCached, denoise, clear, precisionTest, present, capture] =
-      await Promise.all([
-        computePipeline(device, traceModule, 'Progressive path trace pipeline', 'trace_progressive'),
-        computePipeline(device, traceModule, 'Offline path trace pipeline', 'trace_offline'),
-        computePipeline(device, traceModule, 'Flight preview pipeline', 'trace_flight'),
-        computePipeline(device, traceModule, 'Visible geometry pipeline', 'trace_geometry'),
-        computePipeline(device, traceModule, 'Cached surface shading pipeline', 'shade_cached_geometry'),
-        computePipeline(device, traceModule, 'Edge-aware denoise pipeline', 'denoise_display'),
-        computePipeline(device, traceModule, 'Display clear pipeline', 'clear_display'),
-        computePipeline(device, traceModule, 'Deep precision self-test pipeline', 'precision_self_test'),
-        device.createRenderPipelineAsync({
-          label: 'ACES presentation pipeline',
-          layout: 'auto',
-          vertex: { module: presentModule, entryPoint: 'vertex_main' },
-          fragment: {
-            module: presentModule,
-            entryPoint: 'fragment_main',
-            targets: [{ format: canvasFormat }],
-          },
-          primitive: { topology: 'triangle-list' },
-        }),
-        computePipeline(device, captureModule, 'PNG capture pipeline', 'capture_main'),
-      ]);
+    // Some WebGPU software adapters serialize backend compilation internally.
+    // Submitting every large trace variant concurrently can therefore starve
+    // all of them and leave startup unresolved. Sequential creation is quick on
+    // native drivers and keeps the SwiftShader fallback deterministic.
+    const progressive = await computePipeline(
+      device,
+      traceModule,
+      'Progressive path trace pipeline',
+      'trace_progressive',
+      { ENABLE_TRIPLE_SINGLE: 0 },
+    );
+    const offline = await computePipeline(
+      device,
+      traceModule,
+      'Offline path trace pipeline',
+      'trace_offline',
+      { ENABLE_TRIPLE_SINGLE: 0 },
+    );
+    const flight = await computePipeline(
+      device,
+      traceModule,
+      'Flight preview pipeline',
+      'trace_flight',
+    );
+    const geometry = await computePipeline(
+      device,
+      traceModule,
+      'Visible geometry pipeline',
+      'trace_geometry',
+    );
+    const shadeCached = await computePipeline(
+      device,
+      traceModule,
+      'Cached surface shading pipeline',
+      'shade_cached_geometry',
+    );
+    const denoise = await computePipeline(
+      device,
+      traceModule,
+      'Edge-aware denoise pipeline',
+      'denoise_display',
+    );
+    const clear = await computePipeline(
+      device,
+      traceModule,
+      'Display clear pipeline',
+      'clear_display',
+    );
+    const precisionTest = await computePipeline(
+      device,
+      traceModule,
+      'Deep precision self-test pipeline',
+      'precision_self_test',
+    );
+    const present = await device.createRenderPipelineAsync({
+      label: 'ACES presentation pipeline',
+      layout: 'auto',
+      vertex: { module: presentModule, entryPoint: 'vertex_main' },
+      fragment: {
+        module: presentModule,
+        entryPoint: 'fragment_main',
+        targets: [{ format: canvasFormat }],
+      },
+      primitive: { topology: 'triangle-list' },
+    });
+    const capture = await computePipeline(
+      device,
+      captureModule,
+      'PNG capture pipeline',
+      'capture_main',
+    );
     const validationError = await device.popErrorScope();
     if (validationError) {
       throw new Error(`WebGPU pipeline validation failed: ${validationError.message}`);
     }
+    // Triple-single path entry points are optional and expensive to optimize on
+    // software adapters. Compile them in sequence only when G authorizes that
+    // tier, keeping ordinary navigation and settings responsive at startup.
+    const deepProgressive = lazyComputePipeline(() => computePipeline(
+      device,
+      traceModule,
+      'Deep progressive path trace pipeline',
+      'trace_progressive',
+    ));
+    const deepOffline = lazyComputePipeline(async () => {
+      await deepProgressive.load();
+      return computePipeline(
+        device,
+        traceModule,
+        'Deep offline path trace pipeline',
+        'trace_offline',
+      );
+    });
     return {
       progressive,
       offline,
+      deepProgressive,
+      deepOffline,
       flight,
       geometry,
       shadeCached,
@@ -1517,12 +1751,41 @@ function computePipeline(
   module: GPUShaderModule,
   label: string,
   entryPoint: string,
+  constants?: Record<string, number>,
 ): Promise<GPUComputePipeline> {
   return device.createComputePipelineAsync({
     label,
     layout: 'auto',
-    compute: { module, entryPoint },
+    compute: { module, entryPoint, ...(constants === undefined ? {} : { constants }) },
   });
+}
+
+function requiresDeepMandelbulbPath(
+  request: RenderRequest,
+  precision: PrecisionPolicy,
+): boolean {
+  return request.scene.kind === 'mandelbulb'
+    && (precision.tier === 'triple-single' || precision.tier === 'limit');
+}
+
+function lazyComputePipeline(
+  factory: () => Promise<GPUComputePipeline>,
+): LazyComputePipeline {
+  let pending: Promise<GPUComputePipeline | null> | null = null;
+  const lazy: LazyComputePipeline = {
+    current: null,
+    load(): Promise<GPUComputePipeline | null> {
+      pending ??= factory().then(
+        (pipeline) => {
+          lazy.current = pipeline;
+          return pipeline;
+        },
+        () => null,
+      );
+      return pending;
+    },
+  };
+  return lazy;
 }
 
 async function createShaderModule(
@@ -1545,12 +1808,12 @@ async function runPrecisionSelfTest(
 ): Promise<boolean> {
   const output = device.createBuffer({
     label: 'Deep precision self-test output',
-    size: 32,
+    size: 96,
     usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
   });
   const readback = device.createBuffer({
     label: 'Deep precision self-test readback',
-    size: 32,
+    size: 96,
     usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
   });
   try {
@@ -1564,20 +1827,39 @@ async function runPrecisionSelfTest(
     pass.setBindGroup(0, bindGroup);
     pass.dispatchWorkgroups(1);
     pass.end();
-    encoder.copyBufferToBuffer(output, 0, readback, 0, 32);
+    encoder.copyBufferToBuffer(output, 0, readback, 0, 96);
     device.queue.submit([encoder.finish()]);
     await device.queue.onSubmittedWorkDone();
     await readback.mapAsync(GPUMapMode.READ);
     const values = new Float32Array(readback.getMappedRange().slice(0));
     const reconstructed = [
-      (values[0] ?? 0) + (values[1] ?? 0),
-      (values[2] ?? 0) + (values[3] ?? 0),
-      (values[4] ?? 0) + (values[5] ?? 0),
+      (values[0] ?? 0) + (values[1] ?? 0) + (values[2] ?? 0),
+      (values[3] ?? 0) + (values[4] ?? 0) + (values[5] ?? 0),
+      (values[6] ?? 0) + (values[7] ?? 0) + (values[8] ?? 0),
     ] as const;
     const expected = precisionOracle();
     const finite = reconstructed.every(Number.isFinite);
     const error = Math.max(...reconstructed.map((value, index) => Math.abs(value - (expected[index] ?? 0))));
-    return finite && values[6] === 44 && values[7] === 1 && error < 2e-6;
+    const retained = (values[12] ?? 0) + (values[13] ?? 0) + (values[14] ?? 0);
+    const expectedRetained = 2 ** -25 + 2 ** -50;
+    const retainedError = Math.abs(retained - expectedRetained);
+    const multiplied = (values[16] ?? 0) + (values[17] ?? 0) + (values[18] ?? 0);
+    const expectedMultiplied = 2 * expectedRetained + expectedRetained ** 2;
+    const multipliedError = Math.abs(multiplied - expectedMultiplied);
+    const retainedSquared = (values[20] ?? 0) + (values[21] ?? 0) + (values[22] ?? 0);
+    const retainedSquaredError = Math.abs(retainedSquared - expectedRetained ** 2);
+    return finite
+      && values[9] === 62
+      && values[10] === 1
+      && values[15] === 1
+      && values[19] === 1
+      && values[23] === 1
+      && (values[13] ?? 0) !== 0
+      && (values[21] ?? 0) !== 0
+      && error < 2e-7
+      && retainedError < 1e-20
+      && multipliedError < 1e-18
+      && retainedSquaredError < 1e-28;
   } catch {
     return false;
   } finally {
@@ -1590,43 +1872,17 @@ async function runPrecisionSelfTest(
 }
 
 function precisionOracle(): readonly [number, number, number] {
-  const point: [number, number, number] = [0.25 + 1e-8, -0.3 - 2e-8, 0.1 + 3e-8];
+  const point: [number, number, number] = [
+    0.25 + 1e-8 + 1e-16,
+    -0.3 - 2e-8 - 2e-16,
+    0.1 + 3e-8 + 3e-16,
+  ];
   let orbit: [number, number, number] = [...point];
   for (let iteration = 0; iteration < 3; iteration += 1) {
-    const powered = integerPowerMap(orbit, 8);
+    const powered = canonicalMandelbulbPower(orbit, 8);
     orbit = [powered[0] + point[0], powered[1] + point[1], powered[2] + point[2]];
   }
   return orbit;
-}
-
-function integerPowerMap(
-  value: readonly [number, number, number],
-  power: number,
-): [number, number, number] {
-  const rho = Math.hypot(value[0], value[1]);
-  const azimuth = rho > 1e-20 ? complexPower([value[0] / rho, value[1] / rho], power) : [1, 0] as const;
-  const elevation = complexPower([rho, value[2]], power);
-  return [elevation[0] * azimuth[0], elevation[0] * azimuth[1], elevation[1]];
-}
-
-function complexPower(
-  value: readonly [number, number],
-  power: number,
-): [number, number] {
-  let result: [number, number] = [1, 0];
-  let base: [number, number] = [value[0], value[1]];
-  let exponent = power;
-  while (exponent > 0) {
-    if ((exponent & 1) !== 0) {
-      result = [
-        result[0] * base[0] - result[1] * base[1],
-        result[0] * base[1] + result[1] * base[0],
-      ];
-    }
-    exponent >>= 1;
-    base = [base[0] * base[0] - base[1] * base[1], 2 * base[0] * base[1]];
-  }
-  return result;
 }
 
 async function encodePng(
@@ -1663,6 +1919,58 @@ async function encodePng(
       }
     }, 'image/png');
   });
+}
+
+function navigationProbePixels(width: number, height: number): readonly (readonly [number, number])[] {
+  const centerX = Math.floor(width / 2);
+  const centerY = Math.floor(height / 2);
+  const radiusX = Math.max(1, Math.floor(width * 0.12));
+  const radiusY = Math.max(1, Math.floor(height * 0.12));
+  const candidates = [
+    [centerX, centerY],
+    [centerX - radiusX, centerY],
+    [centerX + radiusX, centerY],
+    [centerX, centerY - radiusY],
+    [centerX, centerY + radiusY],
+    [centerX - radiusX, centerY - radiusY],
+    [centerX + radiusX, centerY + radiusY],
+  ] as const;
+  const seen = new Set<string>();
+  const pixels: [number, number][] = [];
+  for (const [candidateX, candidateY] of candidates) {
+    const x = Math.min(width - 1, Math.max(0, candidateX));
+    const y = Math.min(height - 1, Math.max(0, candidateY));
+    const key = `${x}:${y}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      pixels.push([x, y]);
+    }
+  }
+  return pixels;
+}
+
+function cameraRayDirection(
+  request: RenderRequest,
+  pixelX: number,
+  pixelY: number,
+  width: number,
+  height: number,
+): [number, number, number] {
+  const pose = request.viewBasis ?? getCameraPose(request.camera);
+  const tangent = Math.tan(normalizeTraceSettings(request).fovDegrees * Math.PI / 360);
+  const ndcX = ((pixelX + 0.5) / Math.max(1, width)) * 2 - 1;
+  const ndcY = -(((pixelY + 0.5) / Math.max(1, height)) * 2 - 1);
+  const x = pose.forward[0]
+    + pose.right[0] * ndcX * width / Math.max(1, height) * tangent
+    + pose.up[0] * ndcY * tangent;
+  const y = pose.forward[1]
+    + pose.right[1] * ndcX * width / Math.max(1, height) * tangent
+    + pose.up[1] * ndcY * tangent;
+  const z = pose.forward[2]
+    + pose.right[2] * ndcX * width / Math.max(1, height) * tangent
+    + pose.up[2] * ndcY * tangent;
+  const length = Math.hypot(x, y, z) || 1;
+  return [x / length, y / length, z / length];
 }
 
 function decodeOctahedral(packed: number): [number, number, number] {
@@ -1805,4 +2113,17 @@ function now(): number {
 
 function asError(error: unknown): Error {
   return error instanceof Error ? error : new Error(String(error));
+}
+
+function isAbortError(error: unknown): error is Error {
+  return error instanceof Error && error.name === 'AbortError';
+}
+
+function asAbortError(error: unknown): Error {
+  if (isAbortError(error)) {
+    return error;
+  }
+  const aborted = new Error('Reference-orbit preparation was aborted.');
+  aborted.name = 'AbortError';
+  return aborted;
 }

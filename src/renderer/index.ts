@@ -19,6 +19,7 @@ export type {
   RenderFrameResult,
   RenderRequest,
   SurfacePick,
+  VisibleSurfaceProbe,
   TiledFrameAdaptiveConvergenceOptions,
   TiledFrameImage,
   TiledFrameOptions,
@@ -51,8 +52,10 @@ export {
   computePrecisionPolicy,
   minimumResolvableDistance,
   splitFloat64,
+  splitFloat64Triple,
   splitVec3,
+  splitVec3Triple,
   ulpAtMagnitude,
 } from './precision';
-export type { PrecisionPolicy, PrecisionTier } from './precision';
+export type { GeometryPrecision, PrecisionPolicy, PrecisionTier } from './precision';
 export * from './precision-frontier';

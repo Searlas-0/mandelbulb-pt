@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest';
 
-import type { MandelbrotReferenceOrbit } from '../fractal/perturbation';
+import type {
+  MandelbrotReferenceOrbit,
+  ReferenceOrbitProvider,
+  ReferenceOrbitRequest,
+} from '../fractal/perturbation';
 import {
   commitReferenceDomain,
   createReferenceAtlas,
@@ -94,12 +98,12 @@ function mockOrbit(iterations = 256): MandelbrotReferenceOrbit {
   };
 }
 
-function committedLandscapeAtlas(): ReferenceAtlas {
+function committedLandscapeAtlas(entryOctave = -100): ReferenceAtlas {
   const atlas = createReferenceAtlas();
   const domainTarget = createReferenceDomainTarget({
     id: 'landscape-root',
     center: exactCenter(),
-    entryScale: { octave: -100, fraction: 0 },
+    entryScale: { octave: entryOctave, fraction: 0 },
   });
   const validation = validateReferenceDomainCandidate(atlas, {
     target: domainTarget,
@@ -135,7 +139,7 @@ describe('explicit Mandelbulb deep-resolution locks', () => {
     });
   });
 
-  it('enables a committed token only while settled and within its twelve-stop domain', () => {
+  it('enables one expansion session in flight and settled modes within its 32-stop domain', () => {
     const lockedAt = bulbRequest();
     const token = createDeepResolutionLockToken(lockedAt, {
       revision: 4,
@@ -151,15 +155,15 @@ describe('explicit Mandelbulb deep-resolution locks', () => {
       deepResolutionLock: token,
     };
     const tooDeep: RenderRequest = {
-      ...bulbRequest({ focusOctave: -53 }),
+      ...bulbRequest({ focusOctave: -73 }),
       deepResolutionLock: token,
     };
 
     expect(token).toMatchObject({
-      method: 'double-single',
+      method: 'mandelbulb-expansion',
       revision: 4,
       entryScale: { octave: -40, fraction: 0 },
-      targetScale: { octave: -52, fraction: 0 },
+      targetScale: { octave: -72, fraction: 0 },
     });
     expect(resolveDeepResolution(inside, {
       deepPrecisionAvailable: true,
@@ -168,7 +172,7 @@ describe('explicit Mandelbulb deep-resolution locks', () => {
     expect(resolveDeepResolution(motion, {
       deepPrecisionAvailable: true,
       requiredIterations: 64,
-    })).toMatchObject({ enabled: false, status: 'direct', reason: 'motion-direct' });
+    })).toMatchObject({ enabled: true, status: 'locked', reason: 'authorized' });
     expect(resolveDeepResolution(shallow, {
       deepPrecisionAvailable: true,
       requiredIterations: 64,
@@ -239,6 +243,52 @@ describe('committed Mandelbrot Landscape locks', () => {
     }).enabled).toBe(false);
   });
 
+  it('forwards invalidation immediately to an in-flight reference build', async () => {
+    const atlas = committedLandscapeAtlas();
+    const request = landscapeRequest();
+    const token = createDeepResolutionLockToken(request, { atlas });
+    const lockedRequest: RenderRequest = { ...request, deepResolutionLock: token };
+    const decision = resolveDeepResolution(lockedRequest, {
+      deepPrecisionAvailable: true,
+      requiredIterations: 64,
+    });
+    const renderer = new WebGPURenderer({} as HTMLCanvasElement);
+    const internals = renderer as unknown as {
+      deepPrecisionAvailable: boolean;
+      referenceOrbitProvider: ReferenceOrbitProvider;
+      prepareLandscapeReference(
+        nextRequest: RenderRequest,
+        maxIterations: number,
+        nextDecision: typeof decision,
+      ): Promise<unknown>;
+    };
+    let observedSignal: AbortSignal | undefined;
+    internals.deepPrecisionAvailable = true;
+    internals.referenceOrbitProvider = {
+      buildReferenceOrbit(buildRequest: ReferenceOrbitRequest): Promise<MandelbrotReferenceOrbit> {
+        observedSignal = buildRequest.signal;
+        return new Promise((_resolve, reject) => {
+          const rejectAbort = (): void => {
+            const error = new Error('cancelled by renderer invalidation');
+            error.name = 'AbortError';
+            reject(error);
+          };
+          if (buildRequest.signal?.aborted) {
+            rejectAbort();
+          } else {
+            buildRequest.signal?.addEventListener('abort', rejectAbort, { once: true });
+          }
+        });
+      },
+    };
+
+    const preparation = internals.prepareLandscapeReference(lockedRequest, 64, decision);
+    renderer.invalidate();
+
+    await expect(preparation).rejects.toMatchObject({ name: 'AbortError' });
+    expect(observedSignal?.aborted).toBe(true);
+  });
+
   it('exits on exact focus change, depth, scene mismatch, or orbit exhaustion', () => {
     const atlas = committedLandscapeAtlas();
     const request = landscapeRequest();
@@ -276,6 +326,52 @@ describe('committed Mandelbrot Landscape locks', () => {
       deepPrecisionAvailable: true,
       requiredIterations: 257,
     }).reason).toBe('reference-exhausted');
+  });
+
+  it('exits when the camera frustum leaves the committed landscape chart', () => {
+    const atlas = committedLandscapeAtlas();
+    const request = landscapeRequest();
+    const token = createDeepResolutionLockToken(request, { atlas });
+    const entryWorldScale = 2 ** -100;
+    const moved: RenderRequest = {
+      ...request,
+      camera: {
+        ...request.camera,
+        pivot: [request.camera.pivot[0] + 4 * entryWorldScale, ...request.camera.pivot.slice(1)] as [number, number, number],
+      },
+      deepResolutionLock: token,
+    };
+
+    expect(resolveDeepResolution(moved, {
+      deepPrecisionAvailable: true,
+      requiredIterations: 64,
+    }).reason).toBe('spatial-domain-exit');
+  });
+
+  it('authorizes an exact deep view projected into bounded checkpoint-local coordinates', () => {
+    const atlas = committedLandscapeAtlas(-120);
+    const request: RenderRequest = {
+      ...landscapeRequest({ focusOctave: 0 }),
+      camera: {
+        ...PRESETS.classic.camera,
+        log2Distance: -8,
+      },
+      scene: {
+        ...landscapeRequest({ focusOctave: 0 }).scene,
+        landscape: {
+          ...landscapeRequest({ focusOctave: 0 }).scene.landscape,
+          focusWorld: [0, 0, 0],
+          coordinateScale: { octave: 0, fraction: 0 },
+        },
+      },
+      exactViewScale: { octave: -120, fraction: 0 },
+    };
+
+    const token = createDeepResolutionLockToken(request, { atlas });
+    expect(resolveDeepResolution({ ...request, deepResolutionLock: token }, {
+      deepPrecisionAvailable: true,
+      requiredIterations: 64,
+    })).toMatchObject({ enabled: true, status: 'locked', reason: 'authorized' });
   });
 
   it('rejects landscape issuance without a committed atlas', () => {

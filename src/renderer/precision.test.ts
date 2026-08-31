@@ -4,7 +4,9 @@ import {
   computePrecisionPolicy,
   minimumResolvableDistance,
   splitFloat64,
+  splitFloat64Triple,
   splitVec3,
+  splitVec3Triple,
   ulpAtMagnitude,
 } from './precision';
 
@@ -15,6 +17,19 @@ describe('precision policy', () => {
     expect(high).toBe(Math.fround(value));
     expect(high + low).toBeCloseTo(value, 14);
     expect(low).not.toBe(0);
+  });
+
+  it('retains the host double in a normalized three-component expansion', () => {
+    const value = 1 + 2 ** -25 + 2 ** -50;
+    const [high, middle, low] = splitFloat64Triple(value);
+    expect(high).toBe(1);
+    expect(middle).not.toBe(0);
+    expect(low).not.toBe(0);
+    expect(high + middle + low).toBe(value);
+
+    const split = splitVec3Triple([value, -value, 0.25]);
+    expect(split.high[0] + split.middle[0] + split.low[0]).toBe(value);
+    expect(split.high[1] + split.middle[1] + split.low[1]).toBe(-value);
   });
 
   it('splits signed vectors and sanitizes non-finite host values', () => {
@@ -32,17 +47,20 @@ describe('precision policy', () => {
     expect(splitFloat64(Number.MAX_VALUE).every(Number.isFinite)).toBe(true);
   });
 
-  it('selects f32, deep, and limit tiers monotonically', () => {
+  it('selects f32, double-single, triple-single, and limit tiers monotonically', () => {
     const common = { pivot: [1, 0, 0] as [number, number, number], fovDegrees: 42, renderHeight: 1440, deepAvailable: true };
     const ordinary = computePrecisionPolicy({ ...common, distance: 3 });
-    const deep = computePrecisionPolicy({ ...common, distance: 1e-2 });
-    const limit = computePrecisionPolicy({ ...common, distance: 1e-10 });
+    const doubleSingle = computePrecisionPolicy({ ...common, distance: 1e-2 });
+    const tripleSingle = computePrecisionPolicy({ ...common, distance: 1e-10 });
+    const limit = computePrecisionPolicy({ ...common, distance: 1e-16 });
 
     expect(ordinary.tier).toBe('f32');
-    expect(deep.tier).toBe('deep');
+    expect(doubleSingle.tier).toBe('double-single');
+    expect(tripleSingle.tier).toBe('triple-single');
     expect(limit.tier).toBe('limit');
-    expect(ordinary.pixelWorldSize).toBeGreaterThan(deep.pixelWorldSize);
-    expect(deep.pixelWorldSize).toBeGreaterThan(limit.pixelWorldSize);
+    expect(ordinary.pixelWorldSize).toBeGreaterThan(doubleSingle.pixelWorldSize);
+    expect(doubleSingle.pixelWorldSize).toBeGreaterThan(tripleSingle.pixelWorldSize);
+    expect(tripleSingle.pixelWorldSize).toBeGreaterThan(limit.pixelWorldSize);
   });
 
   it('reports unavailable deep precision rather than false geometry', () => {
@@ -66,7 +84,7 @@ describe('precision policy', () => {
       deepAvailable: true,
     });
     const distant = computePrecisionPolicy({
-      pivot: [1e9, 0, 0],
+      pivot: [1e18, 0, 0],
       distance: 1,
       fovDegrees: 42,
       renderHeight: 1440,
@@ -76,7 +94,7 @@ describe('precision policy', () => {
     expect(local.tier).toBe('f32');
     expect(distant.tier).toBe('limit');
     expect(distant.f32Ulp).toBeGreaterThan(local.f32Ulp);
-    expect(distant.precisionFloorWorld).toBe(distant.deepUlp * 16);
+    expect(distant.precisionFloorWorld).toBe(distant.tripleSingleUlp * 16);
   });
 
   it('sanitizes invalid scale inputs and reports finite derived metrics', () => {
@@ -117,5 +135,52 @@ describe('precision policy', () => {
 
     expect(deep).toBeLessThan(ordinary / 100_000);
     expect(deep).toBeGreaterThan(0);
+  });
+
+  it('keeps the requested 1e13 Mandelbulb magnification inside the guarded tier', () => {
+    const policy = computePrecisionPolicy({
+      pivot: [1, 0, 0],
+      distance: 3.4e-13,
+      fovDegrees: 42,
+      renderHeight: 2_160,
+      deepAvailable: true,
+    });
+
+    expect(policy.magnification).toBeCloseTo(1e13, 8);
+    expect(policy.tier).toBe('triple-single');
+    expect(policy.pixelWorldSize).toBeGreaterThan(
+      policy.tripleSingleUlp * 16,
+    );
+    expect(3.4e-13).toBeGreaterThan(policy.hostUlp * 16);
+  });
+
+  it('stops before binary64 camera motion loses the local chart', () => {
+    const policy = computePrecisionPolicy({
+      pivot: [1, 0, 0],
+      distance: 2 ** -49,
+      fovDegrees: 42,
+      renderHeight: 1_440,
+      deepAvailable: true,
+    });
+
+    expect(policy.tier).toBe('limit');
+    expect(policy.hostUlp).toBe(2 ** -52);
+  });
+
+  it('separates projected surface depth from shader-local coordinate scale', () => {
+    const policy = computePrecisionPolicy({
+      pivot: [1, 0, 0],
+      distance: 1e-10,
+      coordinateScale: 3.4,
+      fovDegrees: 42,
+      renderHeight: 1_440,
+      deepAvailable: true,
+    });
+
+    expect(policy.tier).toBe('triple-single');
+    expect(policy.precisionFloorLocal).toBeCloseTo(
+      policy.precisionFloorWorld / 3.4,
+      20,
+    );
   });
 });

@@ -206,4 +206,23 @@ describe('bounded fixed-point Mandelbrot reference orbits', () => {
       signal: controller.signal,
     })).rejects.toMatchObject({ name: 'AbortError' });
   });
+
+  it('yields long reference construction so a live abort can interrupt it', async () => {
+    const provider = new FixedPointReferenceOrbitProvider({
+      minimumPrecisionBits: 256,
+      maximumPrecisionBits: 512,
+      maximumIterations: 256,
+    });
+    const controller = new AbortController();
+    const building = provider.buildReferenceOrbit({
+      center: exactCenter(0, 0),
+      scale: { coefficient: '1', exponent2: -220 },
+      maxIterations: 256,
+      signal: controller.signal,
+    });
+    queueMicrotask(() => controller.abort());
+
+    await expect(building).rejects.toMatchObject({ name: 'AbortError' });
+    expect(provider.cacheStats.entries).toBe(0);
+  });
 });

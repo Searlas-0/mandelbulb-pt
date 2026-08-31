@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { createOrbitCamera } from '../camera/math';
+import { createOrbitCamera, getCameraPose } from '../camera/math';
 import { PRESETS } from '../state/presets';
 import type { RenderRequest } from './types';
 import {
@@ -39,7 +39,7 @@ describe('renderer uniform normalization and packing', () => {
     expect(new Float32Array(createPresentUniformData(Number.NaN))[0]).toBeCloseTo(0.05);
   });
 
-  it('packs the canonical camera, split pivot, lighting, and tiled counters', () => {
+  it('packs the camera-relative ray chart, lighting, and tiled counters', () => {
     const camera = createOrbitCamera({
       pivot: [1.00000003125, -2.0000000625, 0.25],
       yawDegrees: 0,
@@ -70,18 +70,27 @@ describe('renderer uniform normalization and packing', () => {
     });
     const floats = new Float32Array(buffer);
     const uints = new Uint32Array(buffer);
+    const cameraOrigin = getCameraPose(camera).position;
 
     expect(buffer.byteLength).toBe(TRACE_UNIFORM_SIZE);
     expect(slot(uints, 0)).toEqual([800, 600, 12, 3]);
     expect(slot(uints, 1)).toEqual([1_600, 1_200, 16, 32]);
     expect(slot(floats, 2)[3]).toBe(4);
-    expect((slot(floats, 2)[0] ?? 0) + (slot(floats, 3)[0] ?? 0)).toBeCloseTo(
-      camera.pivot[0],
-      7,
+    expect(
+      (slot(floats, 2)[0] ?? 0)
+      + (slot(floats, 3)[0] ?? 0)
+      + (slot(floats, 20)[0] ?? 0),
+    ).toBeCloseTo(
+      cameraOrigin[0],
+      14,
     );
-    expect((slot(floats, 2)[1] ?? 0) + (slot(floats, 3)[1] ?? 0)).toBeCloseTo(
-      camera.pivot[1],
-      7,
+    expect(
+      (slot(floats, 2)[1] ?? 0)
+      + (slot(floats, 3)[1] ?? 0)
+      + (slot(floats, 20)[1] ?? 0),
+    ).toBeCloseTo(
+      cameraOrigin[1],
+      14,
     );
     expect(slot(floats, 4).slice(0, 3)).toEqual([-1, 0, 0]);
     expect(slot(floats, 5).slice(0, 3)).toEqual([0, 1, 0]);
@@ -92,7 +101,7 @@ describe('renderer uniform normalization and packing', () => {
       0.30000001192092896,
       4,
     ]);
-    expect(slot(uints, 11)).toEqual([36, 384, 5, 0]);
+    expect(slot(uints, 11)).toEqual([128, 512, 5, 0]);
     expect(slot(uints, 12)).toEqual([7, 1, 4, 0]);
   });
 
@@ -230,6 +239,28 @@ describe('renderer uniform normalization and packing', () => {
       phase: 0,
       deepArithmeticEnabled: true,
     });
+    const physicalDollyClose = resolveTraceConfiguration({
+      ...classicRequest('converging'),
+      surfaceDistanceHint: 1e-8,
+      projectionDistanceHint: 1e-8,
+    }, {
+      width: 2_560,
+      height: 1_440,
+      sampleIndex: 0,
+      phase: 0,
+      deepArithmeticEnabled: true,
+    });
+    const directBaseline = resolveTraceConfiguration({
+      ...classicRequest('converging'),
+      projectionDistanceHint: 1e-10,
+    }, {
+      width: 2_560,
+      height: 1_440,
+      sampleIndex: 0,
+      phase: 0,
+      deepArithmeticEnabled: false,
+      forceF32Geometry: true,
+    });
     const unlocked = resolveTraceConfiguration(closeRequest, {
       width: 2_560,
       height: 1_440,
@@ -254,19 +285,27 @@ describe('renderer uniform normalization and packing', () => {
       }),
     );
 
-    expect(flight.effectiveIterations).toBeLessThanOrEqual(32);
-    expect(flight.effectiveSteps).toBeLessThanOrEqual(96);
+    expect(flight.effectiveIterations).toBeLessThanOrEqual(64);
+    expect(flight.effectiveSteps).toBeLessThanOrEqual(128);
     expect(flight.effectiveBounces).toBe(1);
     expect(settled.effectiveIterations).toBeGreaterThan(
       closeRequest.settings.maxIterations,
     );
-    expect(settled.effectiveSteps).toBeGreaterThanOrEqual(384);
-    expect(settled.precision.tier).toBe('deep');
-    expect(fixedFovClose.precision.pixelWorldSize).toBeCloseTo(
-      settled.precision.pixelWorldSize,
-      16,
+    expect(settled.effectiveSteps).toBe(512);
+    expect(settled.precision.tier).toBe('double-single');
+    expect(fixedFovClose.precision.tier).toBe('f32');
+    expect(physicalDollyClose.precision.tier).toBe('double-single');
+    expect(directBaseline.precision.tier).toBe('f32');
+    expect(physicalDollyClose.precision.precisionFloorLocal).toBeCloseTo(
+      physicalDollyClose.precision.precisionFloorWorld / 3.4,
+      18,
     );
-    expect(fixedFovClose.effectiveIterations).toBe(settled.effectiveIterations);
+    expect(fixedFovClose.precision.pixelWorldSize).toBeGreaterThan(
+      settled.precision.pixelWorldSize,
+    );
+    expect(fixedFovClose.effectiveIterations).toBeGreaterThan(
+      classicRequest().settings.maxIterations,
+    );
     expect(slot(uniforms, 12)[3]).toBe(1);
     expect(unlocked.precision.tier).toBe('deep-unavailable');
     expect(slot(unlockedUniforms, 12)[3]).toBe(0);
@@ -318,6 +357,7 @@ describe('renderer invalidation signatures', () => {
       camera: { ...request.camera, log2Distance: request.camera.log2Distance - 1 },
     };
     const approached: RenderRequest = { ...request, surfaceDistanceHint: 0.01 };
+    const projectedDepth: RenderRequest = { ...request, projectionDistanceHint: 0.01 };
     const projected: RenderRequest = {
       ...request,
       exactViewScale: { octave: -80, fraction: 0.125 },
@@ -329,6 +369,7 @@ describe('renderer invalidation signatures', () => {
     expect(createRadianceSignature(radiance)).not.toBe(createRadianceSignature(request));
     expect(createGeometrySignature(moved)).not.toBe(createGeometrySignature(request));
     expect(createGeometrySignature(approached)).not.toBe(createGeometrySignature(request));
+    expect(createGeometrySignature(projectedDepth)).not.toBe(createGeometrySignature(request));
     expect(createGeometrySignature(projected)).not.toBe(createGeometrySignature(request));
   });
 
