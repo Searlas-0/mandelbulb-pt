@@ -4,8 +4,7 @@ import type { Vec3 } from '../state/types';
 export type GeometryPrecision =
   | 'f32'
   | 'double-single'
-  | 'triple-single'
-  | 'landscape-reference';
+  | 'triple-single';
 
 export type PrecisionTier = GeometryPrecision | 'limit' | 'deep-unavailable';
 

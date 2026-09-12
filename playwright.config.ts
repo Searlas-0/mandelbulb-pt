@@ -1,7 +1,7 @@
 import { defineConfig } from '@playwright/test';
 
 const port = 4173;
-const baseURL = `http://127.0.0.1:${port}`;
+const baseURL = process.env.EXHIBIT_URL ?? `http://127.0.0.1:${port}`;
 
 export default defineConfig({
   testDir: './tests',
@@ -22,7 +22,7 @@ export default defineConfig({
     screenshot: 'only-on-failure',
     video: 'retain-on-failure',
   },
-  webServer: {
+  webServer: process.env.EXHIBIT_URL ? undefined : {
     command: `npm run dev -- --host 127.0.0.1 --port ${port} --strictPort`,
     url: baseURL,
     reuseExistingServer: !process.env.CI,

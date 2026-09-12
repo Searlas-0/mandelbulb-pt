@@ -1,7 +1,6 @@
 SHELL := /bin/sh
 
 SOURCE := main.tex
-HERO := $(wildcard hero.png)
 BUILD_DIR := build
 BUILD_PDF := $(BUILD_DIR)/main.pdf
 POSTER_PDF := mandelbulb-poster.pdf
@@ -10,7 +9,7 @@ POSTER_PDF := mandelbulb-poster.pdf
 
 all: $(POSTER_PDF)
 
-$(POSTER_PDF): $(SOURCE) $(HERO)
+$(POSTER_PDF): $(SOURCE)
 	@mkdir -p $(BUILD_DIR)
 	latexmk -g -lualatex -interaction=nonstopmode -halt-on-error -file-line-error \
 		-outdir=$(BUILD_DIR) $(SOURCE)

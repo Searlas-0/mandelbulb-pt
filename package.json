@@ -1,7 +1,7 @@
 {
   "name": "mandelbulb-pt",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "engines": {
     "node": ">=22.13.0"
@@ -11,13 +11,14 @@
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "lint": "eslint .",
-    "test": "vitest run --passWithNoTests",
+    "test": "vitest run",
     "test:watch": "vitest",
     "test:e2e": "playwright test",
     "test:e2e:install": "playwright install chromium",
     "check": "npm run lint && npm run test && npm run build",
     "poster": "make -C poster",
-    "poster:check": "make -C poster check"
+    "poster:check": "make -C poster check",
+    "test:soak": "SOAK_MINUTES=30 playwright test tests/soak.spec.ts"
   },
   "devDependencies": {
     "@eslint/js": "10.0.1",
@@ -29,8 +30,5 @@
     "typescript-eslint": "8.68.0",
     "vite": "8.2.2",
     "vitest": "4.1.11"
-  },
-  "dependencies": {
-    "mediabunny": "^1.55.3"
   }
 }
